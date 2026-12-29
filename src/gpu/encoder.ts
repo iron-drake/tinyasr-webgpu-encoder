@@ -26,8 +26,8 @@ export interface Probe {
   size: (layout: Layout) => number;
 }
 
-export function planFor(model: ModelFile, language: number): Plan {
-  return (model.settings.get('arch') === 1 ? zapformer : zipformer)(new Weights(model), language);
+export function planFor(model: ModelFile): Plan {
+  return (model.settings.get('arch') === 1 ? zapformer : zipformer)(new Weights(model));
 }
 
 export class GpuEncoder {
@@ -62,8 +62,8 @@ export class GpuEncoder {
     this.#inputs = device.createBuffer({ label: 'inputs', size: jobs.length * NUMBERS, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   }
 
-  static async create(device: GPUDevice, model: ModelFile, language: number): Promise<GpuEncoder> {
-    const plan = planFor(model, language);
+  static async create(device: GPUDevice, model: ModelFile): Promise<GpuEncoder> {
+    const plan = planFor(model);
     const storage = (binding: number, type: GPUBufferBindingType): GPUBindGroupLayoutEntry => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } });
     const layout = device.createBindGroupLayout({
       entries: [
@@ -95,18 +95,18 @@ export class GpuEncoder {
     return new Set(this.#pipelines).size;
   }
 
-  /** From the features of a phrase (80 numbers per frame) to what the decoder reads. */
-  encode(features: Float32Array<ArrayBuffer>, probes: Probe[] = [], seen: Float32Array[] = []): Promise<Encoded> {
-    const result = this.#busy.then(() => this.#run(features, probes, seen)).catch((error: Error) => {
+  /** From the features of a phrase (80 numbers per frame) to what the decoder reads. `language`: its number in the model. */
+  encode(features: Float32Array<ArrayBuffer>, language: number, probes: Probe[] = [], seen: Float32Array[] = []): Promise<Encoded> {
+    const result = this.#busy.then(() => this.#run(features, language, probes, seen)).catch((error: Error) => {
       throw this.#lost ? new Error(this.#lost, { cause: error }) : error;
     });
     this.#busy = result.catch(() => {});
     return result;
   }
 
-  async #run(features: Float32Array<ArrayBuffer>, probes: Probe[], seen: Float32Array[]): Promise<Encoded> {
+  async #run(features: Float32Array<ArrayBuffer>, language: number, probes: Probe[], seen: Float32Array[]): Promise<Encoded> {
     const { device, plan } = this;
-    const layout = await this.#prepare(features);
+    const layout = await this.#prepare(features, language);
     const memory = this.#memory!;
     const answer = this.#answer!;
 
@@ -138,11 +138,11 @@ export class GpuEncoder {
   }
 
   /** Sends the features of a phrase to the GPU, and the numbers for every job. */
-  async #prepare(features: Float32Array<ArrayBuffer>): Promise<Layout> {
+  async #prepare(features: Float32Array<ArrayBuffer>, language: number): Promise<Layout> {
     const { device, plan } = this;
     const count = features.length / 80;
     if (count > plan.longest) throw new Error(`this is longer than ${plan.longest / 100} seconds.`);
-    const layout = plan.layout(count);
+    const layout = plan.layout(count, language);
     await this.#reserve(layout);
     const inputs = new Uint32Array((plan.jobs.length * NUMBERS) / 4);
     for (const [i, { program, values, name }] of plan.jobs.entries()) {
@@ -169,16 +169,16 @@ export class GpuEncoder {
    * How long the GPU works on every kind of job for a phrase, in milliseconds, if it has a clock for that. Every job runs
    * by itself here, so all of them together take longer than usual.
    */
-  profile(features: Float32Array<ArrayBuffer>, rounds: number): Promise<Map<string, number> | undefined> {
-    const result = this.#busy.then(() => this.#profile(features, rounds));
+  profile(features: Float32Array<ArrayBuffer>, language: number, rounds: number): Promise<Map<string, number> | undefined> {
+    const result = this.#busy.then(() => this.#profile(features, language, rounds));
     this.#busy = result.catch(() => {});
     return result;
   }
 
-  async #profile(features: Float32Array<ArrayBuffer>, rounds: number): Promise<Map<string, number> | undefined> {
+  async #profile(features: Float32Array<ArrayBuffer>, language: number, rounds: number): Promise<Map<string, number> | undefined> {
     const { device, plan } = this;
     if (!device.features.has('timestamp-query')) return undefined;
-    const layout = await this.#prepare(features);
+    const layout = await this.#prepare(features, language);
     const count = plan.jobs.length * 2;
     const clock = device.createQuerySet({ type: 'timestamp', count });
     const times = device.createBuffer({ size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });

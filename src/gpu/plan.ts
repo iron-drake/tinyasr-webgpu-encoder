@@ -27,7 +27,8 @@ export interface Job {
 export interface Plan {
   jobs: Job[];
   weights: Weights;
-  layout(features: number): Layout;
+  /** `language`: its number in the model. */
+  layout(features: number, language: number): Layout;
   /** Channels of the result, which is at \`at.result\`, frame by frame. */
   width: number;
   /** The longest phrase, in frames of its features. */

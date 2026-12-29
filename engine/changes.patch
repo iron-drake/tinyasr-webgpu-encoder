@@ -27,15 +27,18 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
      if edges.len() <= 8 {
 --- a/src/file.rs
 +++ b/src/file.rs
-@@ -331,7 +331,7 @@
+@@ -331,9 +331,9 @@
              let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
              let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
              let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
 -            let cg = self.ctx_graph.as_ref();
 +            let cg = self.ctx_graph.as_ref().map(|g| g as &dyn crate::terms::Bias);
              let (tk, map) = match pre {
-                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
+-                Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
++                Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg, false), map),
                  None => {
+                     let (x, map) = compress(self.audio_slice(a, b), self.vf_slice(a, b), a as i64);
+                     (self.m.asr.full(&x, self.lang, self.beam, false, cg), map)
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -57,7 +57,9 @@
@@ -123,13 +126,25 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
  /// One beam-search hypothesis: decoder state, total log-probability, tokens, context graph state.
  #[derive(Clone)]
  pub struct Hyp {
-@@ -1310,7 +1360,30 @@
+@@ -1310,7 +1360,42 @@
      logp: f32,
      toks: Vec<Token>,
      pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
 -    ctx: u16,      // Aho-Corasick context biasing state (0 when unused)
 +    terms: Progress,
++    text: u64, // a number for the tokens, to compare them quickly
 +}
++
++/// A hypothesis that jumps over a frame, for a quick search.
++struct Jump {
++    text: u64,
++    logp: f32,
++    fair: f32,
++}
++
++/// In a quick search, a hypothesis ends if it is so far behind one that has already jumped over its frame, or behind any
++/// that has the same text. That is about half the work, but a few names and terms fewer are found.
++const QUICK_GAP: f32 = 4.0;
 +
 +impl Hyp {
 +    /// How likely it is without a bonus for a term that is not complete. A search that only follows the best ones with
@@ -155,7 +170,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
  }
  
  struct DecConv2 {
-@@ -1350,6 +1423,8 @@
+@@ -1350,6 +1435,8 @@
      /// "vad_off" text settings; default 0.5 / 0.35).
      pub vad_on: f32,
      pub vad_off: f32,
@@ -164,7 +179,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
  }
  
  /// A language of the model: its code and how its text is written, all from the model file (TZF3: "lang.K" = code,
-@@ -1471,7 +1546,13 @@
+@@ -1471,7 +1558,13 @@
      /// later.
      #[cold]
      pub fn from_bytes(b: &[u8]) -> Result<Model, &'static str> {
@@ -179,7 +194,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
      }
  
      /// Load a `.tzf` model directly from disk, reading one tensor at a time (~1 MiB scratch buffer)
-@@ -1480,16 +1561,20 @@
+@@ -1480,16 +1573,20 @@
      #[cold]
      pub fn from_file(path: &std::path::Path) -> Result<Model, &'static str> {
          let file = std::fs::File::open(path).map_err(|_| "model file: cannot open")?;
@@ -203,7 +218,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
              let z = crate::zapformer::ZapEncoder::load(&mut w)?;
              let (d0, enc_dim) = (z.d0, z.enc_dim);
              (None, Vec::new(), Vec::new(), Some(z), d0, enc_dim, 0usize)
-@@ -1788,6 +1873,7 @@
+@@ -1788,6 +1885,7 @@
              langs,
              vad_on,
              vad_off,
@@ -211,7 +226,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
          })
      }
  
-@@ -2127,6 +2213,11 @@
+@@ -2127,6 +2225,11 @@
          crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
      }
  
@@ -223,7 +238,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
      /// Build a per-language context biasing graph from explicit hotword phrases.
      pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
          let (_, ids) = self.joiner.out.get(lang)?;
-@@ -2144,7 +2235,7 @@
+@@ -2144,7 +2247,7 @@
          hyps: &mut Vec<Hyp>,
          frame0: u32,
          beam: usize,
@@ -232,7 +247,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
      ) {
          for h in hyps.iter_mut() {
              self.ensure_lang(&mut h.dec, lang);
-@@ -2154,23 +2245,36 @@
+@@ -2154,23 +2257,36 @@
          let (out, ids) = &self.joiner.out[lang];
          let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // (score, hyp, output index, token logp)
          let mut pend: Vec<u32> = Vec::with_capacity(beam);
@@ -273,7 +288,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
                      }
                      if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
                          let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
-@@ -2181,6 +2285,13 @@
+@@ -2181,6 +2297,13 @@
                      }
                  }
              }
@@ -287,7 +302,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
              let n = cand.len();
              let mut next: Vec<Hyp> = Vec::with_capacity(n);
              for &(score, hi, k, lp) in &cand {
-@@ -2189,17 +2300,13 @@
+@@ -2189,17 +2312,13 @@
                  hy.logp = score;
                  if id != 0 {
                      if let Some(cg) = ctx {
@@ -308,16 +323,17 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
              }
              pend.clear();
              pend.extend(next.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id));
-@@ -2216,7 +2323,7 @@
+@@ -2216,7 +2335,8 @@
          t: usize,
          lang: usize,
          beam: usize,
 -        ctx: Option<&crate::context::ContextGraph>,
 +        ctx: Option<&dyn Bias>,
++        quick: bool,
      ) -> Vec<Token> {
          let ep = self.joiner.enc.apply(enc, t);
          let mut ihc = IhCache::default();
-@@ -2227,16 +2334,6 @@
+@@ -2227,16 +2347,6 @@
              dst.clear();
              dst.extend(v.iter().map(|x| x - lse));
          };
@@ -334,15 +350,25 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
          let mut buckets: Vec<Vec<Hyp>> = (0..t).map(|_| Vec::new()).collect();
          let mut done: Vec<Hyp> = Vec::new();
          if t == 0 {
-@@ -2246,6 +2343,7 @@
+@@ -2246,11 +2356,17 @@
          let mut ld: Vec<f32> = Vec::new();
          let mut pend: Vec<u32> = Vec::with_capacity(beam);
          let mut top: Vec<(f32, usize)> = Vec::with_capacity(beam + 1);
 +        let mut extra: Vec<f32> = Vec::new(); // what the context adds to every token
          let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(beam + 1);
          buckets[0] = self.start_beam(lang);
++        let mut jumps: Vec<Vec<Jump>> = (0..t).map(|_| Vec::new()).collect();
          for i in 0..t {
-@@ -2264,6 +2362,10 @@
+             let mut cur = core::mem::take(&mut buckets[i]);
+             for _round in 0..=TDT_MAX_SYM {
++                if quick {
++                    let best = cur.iter().map(|h| h.fair()).chain(jumps[i].iter().map(|j| j.fair)).fold(f32::NEG_INFINITY, f32::max);
++                    cur.retain(|h| h.logp >= best - QUICK_GAP && !jumps[i].iter().any(|j| j.text == h.text && h.logp < j.logp));
++                }
+                 if cur.is_empty() {
+                     break;
+                 }
+@@ -2264,6 +2380,10 @@
                      }
                      cur.swap(j, best);
                  }
@@ -353,7 +379,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
                  cur.truncate(keep);
                  {  // decoder step for the survivors only, as one batch
                      pend.clear();
-@@ -2280,15 +2382,25 @@
+@@ -2280,15 +2400,25 @@
                  for (hi, hy) in cur.iter().enumerate() {
                      lsm_into(&lgall[hi * vn..(hi + 1) * vn], &mut lt);
                      lsm_into(&ldall[hi * dn..(hi + 1) * dn], &mut ld);
@@ -384,7 +410,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
                          };
                          if top.len() < kk || biased > top.last().unwrap().0 {
                              let pos = top.iter().position(|&(v, _)| biased > v).unwrap_or(top.len());
-@@ -2298,6 +2410,11 @@
+@@ -2298,6 +2428,11 @@
                              }
                          }
                      }
@@ -396,7 +422,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
                      cand.clear();
                      for &(biased, k) in &top {
                          for (d, &l) in ld.iter().enumerate() {
-@@ -2314,23 +2431,29 @@
+@@ -2314,23 +2449,35 @@
                              }
                          }
                      }
@@ -416,8 +442,14 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
 +                                nh.terms = hy.terms.follow(cg, id, extra[id as usize], lt[k], i as u32).1;
                              }
                              nh.toks.push(Token { id, frame: i as u32, logp: lt[k] });
++                            nh.text = (nh.text ^ id as u64).wrapping_mul(0x100000001b3).wrapping_add(1);
                              nh.pending = true;
                          }
++                        if quick {
++                            for jumped in jumps[..(i + d).min(t)].iter_mut().skip(i + 1) {
++                                jumped.push(Jump { text: nh.text, logp: nh.logp, fair: nh.fair() });
++                            }
++                        }
                          if d == 0 {
 -                            push(&mut stay, nh);
 +                            nh.merge_into(&mut stay);
@@ -430,7 +462,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
                          }
                      }
                  }
-@@ -2342,19 +2465,17 @@
+@@ -2342,19 +2489,17 @@
                      self.advance(&mut hy.dec, id);
                      hy.pending = false;
                  }
@@ -450,29 +482,33 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
  
      fn start_beam(&self, lang: usize) -> Vec<Hyp> {
 -        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, ctx: 0 }]
-+        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, terms: Progress::default() }]
++        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, terms: Progress::default(), text: 0 }]
      }
  
      fn best(hyps: &[Hyp]) -> Vec<Token> {
-@@ -2407,7 +2528,7 @@
+@@ -2407,9 +2552,9 @@
      /// this thread alone (the encoder still on all): its steps are small, and the other threads sleep through it
      /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
      /// results either way.
 -    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
 +    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&dyn Bias>) -> Vec<Token> {
          match self.encode_audio(audio, lang) {
-             Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
+-            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
++            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx, false),
              None => Vec::new(),
-@@ -2425,7 +2546,7 @@
+         }
+     }
+@@ -2425,18 +2570,16 @@
      }
  
      /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
 -    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
-+    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&dyn Bias>) -> Vec<Token> {
++    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&dyn Bias>, quick: bool) -> Vec<Token> {
          let search = || {
              if beam > 1 {
                  if let Some(dur) = &self.dur {
-@@ -2433,10 +2554,8 @@
+-                    return self.beam_tdt(dur, enc, te, lang, beam, ctx);
++                    return self.beam_tdt(dur, enc, te, lang, beam, ctx, quick);
                  }
                  let mut hyps = self.start_beam(lang);
                  self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
@@ -485,7 +521,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
                  }
                  return Model::best(&hyps);
              }
-@@ -2733,6 +2852,65 @@
+@@ -2733,6 +2876,65 @@
          assert!(vad_thresholds(&map(&[("vad_off", "bad")])).is_err());
      }
  
@@ -553,7 +589,7 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
          assert!(Model::from_bytes(&[]).is_err());
 --- a/src/recognizer.rs
 +++ b/src/recognizer.rs
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,69 @@
 +//! Added by Tabtitles in December 2026: speech in, text out, for a host that has its own voice detector, and maybe its
 +//! own encoder on the GPU.
 +
@@ -609,13 +645,14 @@ somewhere else, the setting "eager", and terms that are followed letter by lette
 +
 +    /// The text of one utterance, from the output of the encoder, and how sure the model is of its tokens on average, as
 +    /// a log-probability. `eager`: how much less likely it becomes at every step that there is nothing. Without it, the
-+    /// model often leaves out a quick "yeah" between longer sentences.
-+    pub fn decode(&mut self, encoded: &[f32], lang: &str, eager: f32) -> Result<(String, f32), String> {
++    /// model often leaves out a quick "yeah" between longer sentences. `quick`: with about half the work, for a text that
++    /// will soon be replaced. Only models that predict durations have this, which are most of them.
++    pub fn decode(&mut self, encoded: &[f32], lang: &str, eager: f32, quick: bool) -> Result<(String, f32), String> {
 +        let lang = self.lang(lang)?;
 +        let model = &mut self.model;
 +        model.eager = eager;
 +        let bias = self.terms[lang].as_ref().map(|t| t as &dyn Bias);
-+        let tokens: Vec<Token> = model.search(encoded, encoded.len() / 512, lang, DEFAULT_BEAM, false, bias);
++        let tokens: Vec<Token> = model.search(encoded, encoded.len() / 512, lang, DEFAULT_BEAM, false, bias, quick);
 +        crate::pool::clear();
 +        let sureness = tokens.iter().map(|t| t.logp).sum::<f32>() / tokens.len().max(1) as f32;
 +        let texts: Vec<String> = balance_quotes(words(&model.pieces, &tokens, 0.0)).into_iter().map(|w| show_quotes(w.w, &model.langs[lang])).collect();

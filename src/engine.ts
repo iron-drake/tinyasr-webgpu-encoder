@@ -2,7 +2,7 @@
 // encoder heard. It also has the encoder, to compare with the GPU and for devices without one. Made by engine/.
 
 /** What engine/src/lib.rs offers. Everything that is not a number is an address in its memory. */
-interface Exports {
+export interface Exports {
   memory: WebAssembly.Memory;
   reserve(bytes: number): number;
   release(address: number, bytes: number): void;
@@ -10,7 +10,7 @@ interface Exports {
   close(speech: number): void;
   features(speech: number, audio: number, samples: number): void;
   encode(speech: number, language: number, bytes: number): void;
-  decode(speech: number, encoded: number, count: number, language: number, bytes: number, eager: number): number;
+  decode(speech: number, encoded: number, count: number, language: number, bytes: number, eager: number, quick: boolean): number;
   expect(speech: number, terms: number, termsBytes: number, language: number, bytes: number, first: number, next: number, deeper: number, floor: number, pause: number): void;
   text_address(speech: number): number;
   text_bytes(speech: number): number;
@@ -39,26 +39,49 @@ export interface Special {
 }
 
 export class Engine {
-  readonly #exports: Exports;
+  readonly exports: Exports;
 
   constructor(program: WebAssembly.Instance) {
-    this.#exports = program.exports as unknown as Exports;
-  }
-
-  get megabytes(): number {
-    return this.#exports.memory.buffer.byteLength / 1e6;
+    this.exports = program.exports as unknown as Exports;
   }
 
   /** Reads a model. Without the encoder, the file does not need to have it. */
   open(file: Uint8Array, encoder: boolean): Speech {
-    const speech = this.pass([file], (at) => this.#exports.open(at, file.length, encoder));
-    if (!speech) throw new Error('the model file is damaged.');
-    return new Speech(this, this.#exports, speech);
+    return this.#speech(this.pass([file], (at) => this.exports.open(at, file.length, encoder)));
+  }
+
+  /** The same for a file of this size that comes in parts. */
+  async openParts(bytes: number, parts: AsyncIterable<Uint8Array>, encoder: boolean): Promise<Speech> {
+    return this.#speech(await this.passParts(bytes, parts, (at) => this.exports.open(at, bytes, encoder)));
+  }
+
+  /** Lets the engine use a file that comes in parts, so that there is never a second copy of it. 0 if it is not complete. */
+  async passParts(bytes: number, parts: AsyncIterable<Uint8Array>, use: (address: number) => number): Promise<number> {
+    const { memory, reserve, release } = this.exports;
+    const address = reserve(bytes);
+    if (!address) throw new Error('there is not enough memory.');
+    try {
+      let at = 0;
+      for await (const part of parts) {
+        if (at + part.length > bytes) return 0;
+        // Other parts of the engine can move its memory in the meantime.
+        new Uint8Array(memory.buffer, address, bytes).set(part, at);
+        at += part.length;
+      }
+      return at === bytes ? use(address) : 0;
+    } finally {
+      release(address, bytes);
+    }
+  }
+
+  #speech(address: number): Speech {
+    if (!address) throw new Error('the model file is damaged.');
+    return new Speech(this, this.exports, address);
   }
 
   /** Lets the engine use some data, as addresses. */
   pass<Result>(data: readonly (Uint8Array | Float32Array)[], use: (...addresses: number[]) => Result): Result {
-    const { memory, reserve, release } = this.#exports;
+    const { memory, reserve, release } = this.exports;
     const places = data.map((each) => {
       const address = reserve(each.byteLength);
       if (!address) throw new Error('there is not enough memory.');
@@ -101,11 +124,11 @@ export class Speech {
     return this.#numbers();
   }
 
-  /** Writes the text, from the output of an encoder. `sureness` is a log-probability. */
-  decode(encoded: Float32Array, language: string, eager: number): { text: string; sureness: number } {
+  /** Writes the text, from the output of an encoder. `sureness` is a log-probability. `quick`: with half the work. */
+  decode(encoded: Float32Array, language: string, eager: number, quick = false): { text: string; sureness: number } {
     const name = letters(language);
     const sureness = this.#engine.pass([encoded, name], (numbers, at) =>
-      this.#exports.decode(this.#address, numbers!, encoded.length, at!, name.length, eager),
+      this.#exports.decode(this.#address, numbers!, encoded.length, at!, name.length, eager, quick),
     );
     return { text: this.#text(), sureness };
   }

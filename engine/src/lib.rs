@@ -69,7 +69,8 @@ pub unsafe extern "C" fn encode(speech: &mut Speech, language: *const u8, bytes:
     speech.numbers = speech.recognizer.encode(&speech.numbers, unsafe { text(language, bytes) }).unwrap();
 }
 
-/// Writes down what is said, from the output of an encoder. Returns how sure it is, as a log-probability.
+/// Writes down what is said, from the output of an encoder. Returns how sure it is, as a log-probability. `quick`: with
+/// half the work, for a text that will soon be replaced.
 ///
 /// # Safety
 /// There are so many numbers and bytes at these addresses.
@@ -81,9 +82,10 @@ pub unsafe extern "C" fn decode(
     language: *const u8,
     bytes: usize,
     eager: f32,
+    quick: bool,
 ) -> f32 {
     let encoded = unsafe { slice::from_raw_parts(encoded, count) };
-    let (text, sureness) = speech.recognizer.decode(encoded, unsafe { text(language, bytes) }, eager).unwrap();
+    let (text, sureness) = speech.recognizer.decode(encoded, unsafe { text(language, bytes) }, eager, quick).unwrap();
     speech.text = text;
     sureness
 }

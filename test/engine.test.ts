@@ -46,6 +46,18 @@ test('the decoder works without the encoder in its file', { skip }, async () => 
   }
 });
 
+test('reads a file that comes in parts, and says if one is missing', { skip }, async () => {
+  const file = withoutEncoder(readModel(await model('ja')));
+  async function* parts(missing = 0) {
+    for (let at = missing; at < file.length; at += 1e6) yield file.subarray(at, at + 1e6);
+  }
+  const one = await engine('engine-relaxed');
+  const encoded = noise(512 * 20).map((value) => value * 30);
+  const speech = await one.openParts(file.length, parts(), false);
+  assert.deepEqual(speech.decode(encoded, 'ja', 3), one.open(file, false).decode(encoded, 'ja', 3));
+  await assert.rejects(one.openParts(file.length, parts(1), false), /damaged/);
+});
+
 test('says which terms a model cannot write, and which are ordinary words', { skip }, async () => {
   const bonus = { first: 1.5, next: 1.5, deeper: 0, floor: -6, pause: 25 };
   const one = await engine('engine-relaxed');

@@ -4,3 +4,5 @@ dist/
 engine/build/
 # An edited copy of TinyASR, from which engine/changes.patch is made
 engine/work/
+# Recordings and models that bench/ downloads
+bench/data/

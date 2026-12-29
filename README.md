@@ -4,13 +4,14 @@
 the browser, and with a list of terms that it should expect. It is made for short phrases, as in the live captions of
 [Tabtitles](https://github.com/iron-drake/tabtitles). For long recordings, see [another port](#another-port).
 
-- **It works**, for both kinds of models: the one for English, Russian and Ukrainian (a Zipformer2) and the one for
-  Japanese (a Zapformer). It reads Telegram's model files as they are; nothing has to be converted.
+- **It works**, for both kinds of models: some are a Zipformer2, such as the one for English, Russian and Ukrainian, and
+  others a Zapformer, such as the one for Japanese. The 17 models that Tabtitles uses for its 27 languages were all checked.
+  It reads Telegram's model files as they are; nothing has to be converted.
 - **It gives the same results as the CPU:** within 0.02 % of TinyASR's own code with exact arithmetic, after every layer.
   This was checked on GPUs that Chromium and Firefox imitate. On two real ones, it wrote the same texts as the CPU.
 - **It is 1.3 to 2.4 times as fast as the CPU** on a Mac and an iPhone, more for longer phrases.
-- **It takes a list of terms**, and then writes 78 % of the names and terms in English business calls correctly, instead
-  of 43 %. In Japanese news, it is 92 % instead of 58 %.
+- **It takes a list of terms**, and then writes 77 % of the names and terms in English business calls correctly, instead
+  of 42 %. In Japanese news, it is 92 % instead of 58 %.
 
 ## Try it
 
@@ -44,6 +45,9 @@ const { ordinary } = recognizer.expect(terms.flatMap(formsOf));
 const { text } = await recognizer.transcribe(samples); // 16 kHz, up to 30 seconds
 const parts = rewrite(text, terms, 'en', ordinary); // with the terms spelled as in the list
 ```
+
+While somebody is still talking, `transcribe(samples, { quick: true })` writes the text with half the effort, which finds
+slightly fewer terms.
 
 `src/worker.ts` shows how to do this away from the page, and `src/models.ts` where the files are.
 
@@ -119,25 +123,42 @@ were not used to choose the settings:
 
 | | Without a list | TinyASR's own | tinyasr-gpu's | Here |
 |---|---|---|---|---|
-| English business calls, 96 minutes, 738 terms | 43 % (92 %) | 66 % (90 %) | 53 % (91 %) | **78 %** (88 %) |
-| English sentences about software, 17 minutes, 233 terms | 57 % (100 %) | 77 % (99.4 %) | 70 % (100 %) | **88 %** (99.5 %) |
-| Japanese news, 43 minutes, 144 terms | 58 % (100 %) | 60 % (100 %) | 65 % (100 %) | **92 %** (100 %) |
-| Japanese developers, 15 minutes, 407 terms, with readings | 23 % (93 %) | 23 % (92 %) | 24 % (93 %) | **57 %** (96 %) |
-| The same business calls, but 200 terms in the list, 611 of them said | 45 % (90 %) | 50 % (84 %) | | **69 %** (83 %) |
+| English business calls, 96 minutes, 689 terms | 42 % (92 %) | 65 % (91 %) | 53 % (91 %) | **77 %** (87 %) |
+| English sentences about software, 17 minutes, 233 terms | 57 % (99 %) | 77 % (99 %) | 70 % (99 %) | **88 %** (99 %) |
+| Japanese news, 47 minutes, 159 terms | 58 % (100 %) | 61 % (100 %) | 67 % (100 %) | **92 %** (100 %) |
+| Japanese developers, 15 minutes, 407 terms, with readings | 23 % (92 %) | 23 % (91 %) | 24 % (92 %) | **54 %** (94 %) |
+| The same business calls, but with 200 terms in the list | 42 % (91 %) | 53 % (88 %) | | **68 %** (86 %) |
 
-The rest of the text gets better, too: in the English calls, 17.1 % of all words were wrong instead of 19.5 %, in the
-Japanese news 7.0 % of the characters instead of 8.1 %. (Every "uh" that it leaves out counts as wrong there.)
+The rest of the text gets better, too: in the English calls, 17.0 % of all words were wrong instead of 19.3 %, in the
+Japanese news 6.8 % of the characters instead of 7.9 %. (Every "uh" that it leaves out counts as wrong there.)
 
 **The price** are names that nobody said. With a list of 40 terms, none of which came up, one of them appeared about every
-three minutes, mostly first names in place of similar words. So a list should only have what will probably be said. The
+two minutes, mostly first names in place of similar words. So a list should only have what will probably be said. The
 longer it is, the more of its terms sound like something else, so from 50 terms on, each one counts a little less.
 
 Apart from the last line, the lists had 25 to 90 terms on average. The recordings are from
 [Contextual Earnings-22](https://huggingface.co/datasets/argmaxinc/contextual-earnings22),
 [Tech-Sentences](https://huggingface.co/datasets/danielrosehill/Tech-Sentences),
 [FLEURS](https://huggingface.co/datasets/google/fleurs) and
-[ADLIB](https://huggingface.co/datasets/holotherapper/adlib-devterm). For tinyasr-gpu, only the
-way it rates terms was rebuilt, in the same search as the others, so its own app may do better or worse.
+[ADLIB](https://huggingface.co/datasets/holotherapper/adlib-devterm). For tinyasr-gpu, only the way it rates terms was
+rebuilt, in the same search as the others, so its own app may do better or worse.
+
+### Check it yourself
+
+`bench/` has the scripts behind the first and the last column. They download the recordings, because not all of them may be
+passed on here:
+
+```sh
+cd bench
+npm install
+node prepare.ts software              # 180 MB
+node terms.ts software                # a minute or two
+node prepare.ts calls                 # 357 MB, and 2 GB of memory
+node terms.ts calls own nobody 200    # with three kinds of lists
+```
+
+The other sets are `news` (542 MB, and 3 GB of memory) and `developers`. The two columns in the middle come from a changed
+version of TinyASR's own program, which is not included.
 
 ### What a list looks like
 
@@ -152,19 +173,18 @@ to spell. "WebGPU" also covers "Web GPU", and the text gets the spelling from th
 cannot write at all, because it lacks one of their letters. In Japanese, that is the case for rare kanji such as 雀.
 
 **In Japanese, English terms need their reading.** The model writes them in katakana, as in ウェブフック, so "Webhook" alone
-hardly helps: 27 % of the developers' terms were found that way, and 57 % with lines such as `Webhook = ウェブフック`.
+hardly helps: 27 % of the developers' terms were found that way, and 54 % with lines such as `Webhook = ウェブフック`.
 
 ## Limits
 
 - Phrases up to 30 seconds. The tables for the attention end there.
-- One language at a time per GPU encoder.
 - Whether it is faster than the CPU depends on the device, so the page measures it. In the best case, only the encoder's
   share of the time goes away, which is two thirds to three quarters.
 - "CPU" means one thread here. TinyASR can use several, which its authors found about 1.4 times as fast with four. Browsers
   only allow that on pages with special headers (cross-origin isolation).
 - The only real GPUs so far were those of a Mac, in Firefox, and an iPhone, in Safari. Nobody has tried it on Android or
-  Windows. Results were only calculated for two of the 17 models that Tabtitles uses. For the others, only the plans were
-  checked.
+  Windows.
+- The test page only offers English and Japanese.
 
 ## Another port
 
@@ -187,6 +207,7 @@ of the memory on the GPU, and its list of terms finds more (see [above](#how-muc
 | `src/tzf.ts` | Reading TinyASR's model files |
 | `src/page.ts`, `src/worker.ts` | The test page |
 | `test/` | `npm test`. With `TINYASR_MODELS=<folder>`, also with real models |
+| `bench/` | How much a list of terms helps, with real recordings |
 
 ## Licence
 

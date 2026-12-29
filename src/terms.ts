@@ -1,6 +1,8 @@
 // Terms that the speaker will probably use, as people type them: one per line, such as "Kubernetes". If the model writes
 // something else for it, that can follow: "Tabtitles = tab titles, tap titles".
 
+import type { Bonus } from './engine.ts';
+
 export interface Term {
   written: string;
   /** What the model may write instead. */
@@ -36,6 +38,15 @@ const apart = (written: string) => written.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2'
 
 /** Everything that the model may write for a term, its usual form first. */
 export const formsOf = ({ written, heard }: Term) => [...new Set([written, apart(written), ...heard])];
+
+/**
+ * For so many names, products and other terms. Measured with real meetings, see the README. The more there are, the more
+ * of them sound like something else, so every doubling from 50 on makes each of them a little less likely.
+ */
+export function usualBonus(terms: number): Bonus {
+  const first = Math.max(0.6, 1.75 - 0.3 * Math.log2(Math.max(1, terms / 50)));
+  return { first, next: 1.5, deeper: 0, floor: -7, pause: 25 };
+}
 
 const GAP = /[\s\u2010-\u2015-]+/g;
 const escape = (text: string) => text.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');

@@ -36,7 +36,7 @@ const LONGEST = 3000;
 const LANES = ['x', 'y', 'z', 'w'] as const;
 const at = (name: string) => (layout: Layout) => layout.at[name]!;
 
-export function zipformer(weights: Weights, language: number): Plan {
+export function zipformer(weights: Weights): Plan {
   const get = (name: string, s: number) => weights.setting(`${name}.${s}`);
   const stacks = Array.from({ length: weights.setting('n_stacks') }, (_, s): Stack => {
     const every = get('downsampling_factor', s);
@@ -64,10 +64,10 @@ export function zipformer(weights: Weights, language: number): Plan {
     width: first.width,
     norm: { bias: weights.values('encoder_embed.out_norm.bias'), scale: Math.exp(weights.value('encoder_embed.out_norm.log_scale')) },
   };
-  const languages = weights.values('lang_embed.weight');
-  const languageAt = weights.put(languages.slice(language * first.width, (language + 1) * first.width));
+  /** A vector for every language, one behind the other. */
+  const languages = weights.put(weights.values('lang_embed.weight'));
 
-  function layout(features: number): Layout {
+  function layout(features: number, language: number): Layout {
     const all = framesOf(features);
     const space = new Space();
     space.take('result', blocks(Math.ceil(all / 2)) * widest);
@@ -91,7 +91,7 @@ export function zipformer(weights: Weights, language: number): Plan {
         space.take(`sound${s}`, b * width);
       }),
     );
-    return { features, frames: all, results: Math.ceil(all / 2), at: { ...space.at, language: languageAt }, size: space.size };
+    return { features, frames: all, results: Math.ceil(all / 2), at: { ...space.at, language: languages + language * first.width }, size: space.size };
   }
 
   const weighted = (name: string, weight: string) => weights.matrix(name, `${weight}.weight`, `${weight}.bias`);

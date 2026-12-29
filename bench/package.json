@@ -1,0 +1,12 @@
+{
+  "name": "tinyasr-webgpu-encoder-bench",
+  "private": true,
+  "description": "Measures how much a list of terms helps, with recordings from Hugging Face.",
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "dependencies": {
+    "@wasm-audio-decoders/flac": "0.2.12",
+    "hyparquet": "1.35.3",
+    "hyparquet-compressors": "1.1.5"
+  }
+}

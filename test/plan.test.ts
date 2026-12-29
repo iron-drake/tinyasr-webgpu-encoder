@@ -14,7 +14,7 @@ const skip = !existsSync(`${MODELS}/en-ru-uk.tzf`) && 'no models here';
 for (const [name, language] of [['en-ru-uk', 'en'], ['ja', 'ja']] as const) {
   test(`the jobs for ${name} are complete`, { skip }, async () => {
     const model = readModel(new Uint8Array(await readFile(`${MODELS}/${name}.tzf`)));
-    const plan = planFor(model, languageNumber(model, language));
+    const plan = planFor(model);
     assert.equal(plan.weights.codeBytes % 16, 0);
     const programs = new Map(plan.jobs.map(({ program, name }) => [program.code, name]));
     assert.ok(programs.size <= 13, `${programs.size} programs`);
@@ -22,7 +22,7 @@ for (const [name, language] of [['en-ru-uk', 'en'], ['ja', 'ja']] as const) {
 
     // From the shortest phrase that the engine passes on to the longest.
     for (const features of [16, 17, 18, 19, 20, 21, 22, 23, 24, 100, 777, plan.longest]) {
-      const layout = plan.layout(features);
+      const layout = plan.layout(features, languageNumber(model, language));
       const bytes = layout.size * 16;
       assert.ok(bytes < 128 * 2 ** 20, `${features} frames need ${bytes} bytes`);
       for (const { name, program, values, groups } of plan.jobs) {

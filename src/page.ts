@@ -1,9 +1,9 @@
 import { Client } from './client.ts';
 import { hasRelaxed } from './load-engine.ts';
 import { LANGUAGES, type Language } from './models.ts';
-import { usualBonus, type Transcript } from './recognizer.ts';
+import type { Transcript } from './recognizer.ts';
 import { RATE, sound } from './sound.ts';
-import { formsOf, parseTerms, rewrite, type Part } from './terms.ts';
+import { formsOf, parseTerms, rewrite, usualBonus, type Part } from './terms.ts';
 import type { Place } from './worker.ts';
 
 const $ = <Type extends HTMLElement>(id: string) => document.getElementById(id) as Type;

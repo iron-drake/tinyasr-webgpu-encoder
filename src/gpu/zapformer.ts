@@ -35,7 +35,7 @@ const LONGEST = 3000;
 const OUTER = 256;
 const at = (name: string) => (layout: Layout) => layout.at[name]!;
 
-export function zapformer(weights: Weights, language: number): Plan {
+export function zapformer(weights: Weights): Plan {
   const get = (name: string, s: number) => weights.setting(`${name}.${s}`);
   const stacks = Array.from({ length: weights.setting('n_stacks') }, (_, s): Stack => {
     const base = `encoder.encoders.${s}`;
@@ -60,13 +60,13 @@ export function zapformer(weights: Weights, language: number): Plan {
     width: OUTER,
     norm: { factor: 0.15 },
   };
-  const languages = weights.values('lang_embed.weight');
-  const languageAt = weights.put(languages.slice(language * OUTER, (language + 1) * OUTER));
+  /** A vector for every language, one behind the other. */
+  const languages = weights.put(weights.values('lang_embed.weight'));
 
   /** The number of frames is always a multiple of four. The front end repeats the last one for that. */
   const own = (every: number) => ({ frames }: Layout) => (blocks(frames) * 4) / every;
 
-  function layout(features: number): Layout {
+  function layout(features: number, language: number): Layout {
     const all = framesOf(features);
     const space = new Space();
     space.take('result', blocks(Math.ceil(all / 2)) * OUTER * 2);
@@ -83,7 +83,7 @@ export function zapformer(weights: Weights, language: number): Plan {
         space.take(`power${s}`, b);
       }),
     );
-    return { features, frames: all, results: Math.ceil(all / 2), at: { ...space.at, language: languageAt }, size: space.size };
+    return { features, frames: all, results: Math.ceil(all / 2), at: { ...space.at, language: languages + language * OUTER }, size: space.size };
   }
 
   const weighted = (name: string, weight: string) => weights.matrix(name, `${weight}.weight`, `${weight}.bias`);
