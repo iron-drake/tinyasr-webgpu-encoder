@@ -12,6 +12,8 @@ the browser, and with a list of terms that it should expect. It is made for shor
 - **It is 1.3 to 2.4 times as fast as the CPU** on a Mac and an iPhone, more for longer phrases.
 - **It takes a list of terms**, and then writes 77 % of the names and terms in English business calls correctly, instead
   of 42 %. In Japanese news, it is 92 % instead of 58 %.
+- **It keeps short replies.** TinyASR alone wrote nothing for 43 of 66 replies such as "Yeah" in recordings of meetings.
+  Here, it was 5 ([more](#short-replies)).
 
 ## Try it
 
@@ -98,6 +100,24 @@ submitted, so the page submits nothing at short intervals until then ([bug 18706
 
 **It does not trust the GPU blindly.** Some drivers calculate wrongly without a word, so `best` in `src/recognizer.ts` lets
 it listen to a short recording first, and only uses it if the CPU hears the same.
+
+## Short replies
+
+In a conversation, many replies are only a "Yeah" or "Right", and TinyASR often writes nothing for them. While it writes, it
+weighs at every step whether there is something at all. Here, "nothing" counts a little less, more so in English than in
+other languages (`EAGER` in `src/recognizer.ts`). In 224 recordings from the
+[AMI Meeting Corpus](https://groups.inf.ed.ac.uk/ami/corpus/), 12 minutes of English meetings:
+
+| | TinyASR alone | tinyasr-gpu's | Here |
+|---|---|---|---|
+| Replies of one or two words that are missing, of 66 | 43 | 34 | **5** |
+| Words wrong | 23.2 % | 22.4 % | **19.0 %** |
+
+[tinyasr-gpu](#another-port) has a rule for this in its second, more thorough pass: all versions of the text together have
+to be likelier than silence. Only that rule was rebuilt here, so its own app may do better or worse. These recordings also
+helped to choose the setting for this version, so it may do a little worse with others. They are not in `bench/`.
+
+The price: a cough or a laugh sometimes becomes a short "Yeah."
 
 ## Terms
 
@@ -193,8 +213,12 @@ independently. It also writes the text on the GPU, for many pieces of a recordin
 on an M4 Pro, according to its documentation. It comes with a finished app with speaker names, a dictionary and search. So
 it is the better choice for recordings.
 
-This one is for phrases of a few seconds, where that gains little. It keeps the weights at 4 bits, which takes about a third
-of the memory on the GPU, and its list of terms finds more (see [above](#how-much-it-helps)).
+This one is for phrases of a few seconds, where that gains little. Its advantages there:
+
+- Its list of terms finds more (see [above](#how-much-it-helps)).
+- It keeps more [short replies](#short-replies).
+- It keeps the weights at 4 bits, which takes about a third of the memory on the GPU.
+- The program is about 0.2 MB to download instead of 1 MB, both compressed. But the other one contains a whole app.
 
 ## Where things are
 
