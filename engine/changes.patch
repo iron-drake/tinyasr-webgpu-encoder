@@ -1,0 +1,1188 @@
+Changes to TinyASR (commit 39021c5), December 2026: a recognizer for one utterance at a time, whose encoder can run
+somewhere else, the setting "eager", and terms that are followed letter by letter (src/terms.rs).
+
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -214,6 +214,21 @@
+     }
+ }
+ 
++impl crate::terms::Bias for ContextGraph {
++    fn row(&self, state: u32, out: &mut Vec<f32>) {
++        out.clear();
++        out.extend((0..self.root.len() as u32).map(|id| self.delta(state as u16, id)));
++    }
++
++    fn next(&self, state: u32, id: u32) -> u32 {
++        self.step(state as u16, id).0 as u32
++    }
++
++    fn finish(&self, state: u32) -> f32 {
++        self.finalize(state as u16)
++    }
++}
++
+ #[inline]
+ fn find_edge(edges: &[(u32, u16)], tok: u32) -> Option<u16> {
+     if edges.len() <= 8 {
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -331,7 +331,7 @@
+             let full = !end && b >= cap_end && (b < n || !self.audio_eof); // cut short: more speech may follow
+             let last = !end && self.audio_eof && b >= n; // the audio ends inside the sentence
+             let a = self.open0.saturating_sub(self.ctx).max(self.base_frame);
+-            let cg = self.ctx_graph.as_ref();
++            let cg = self.ctx_graph.as_ref().map(|g| g as &dyn crate::terms::Bias);
+             let (tk, map) = match pre {
+                 Some((map, (enc, te))) => (self.m.asr.search(&enc, te, self.lang, self.beam, false, cg), map),
+                 None => {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -57,7 +57,9 @@
+ mod onnx;
+ mod par;
+ mod pool;
++mod recognizer;
+ mod session;
++mod terms;
+ mod text;
+ mod tinypar;
+ mod vad;
+@@ -69,6 +71,8 @@
+ 
+ pub use context::DEFAULT_CONTEXT_SCORE;
+ pub use file::Transcription;
++pub use recognizer::Recognizer;
++pub use terms::Bonus;
+ pub use session::Session;
+ pub use vad::{Vad, VadState};
+ 
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -17,6 +17,7 @@
+ use crate::compat::F32Ext;
+ use crate::fbank::{BINS, Fbank};
+ use crate::pool::{copy, give, zeros};
++use crate::terms::Bias;
+ use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, tanh};
+ 
+ // ---------------------------------------------------------------------------------------------- weights
+@@ -1303,6 +1304,55 @@
+ /// Most zero-duration tokens on one frame in TDT greedy before it is forced on (the server scorer's max_sym).
+ const TDT_MAX_SYM: usize = 5;
+ 
++/// How far a hypothesis is with the terms that the context expects.
++#[derive(Clone, Copy, Default)]
++struct Progress {
++    state: u32,
++    /// The part of the bonus for the term so far that was not given, because the model found a token too unlikely.
++    withheld: f32,
++    /// What is taken back if the term does not go on. Never positive.
++    open: f32,
++    /// The last terms, and the frames from which on they may get their bonus again.
++    said: [(u32, u32); 4],
++}
++
++impl Progress {
++    /// What the context adds for a token that is not blank, and what comes after it. `bonus` is from `Bias::row`, `logp`
++    /// is how likely the model itself finds the token, and `now` is the frame.
++    fn follow(&self, ctx: &dyn Bias, id: u32, bonus: f32, logp: f32, now: u32) -> (f32, Progress) {
++        let mut next = Progress { state: ctx.next(self.state, id), ..*self };
++        let (before, was_complete, _) = ctx.place(self.state);
++        let (term, complete, all) = ctx.place(next.state);
++        // If the term begins with this token, this is all of its bonus so far.
++        let begins = bonus > all - 1e-3;
++        // The same term again so soon gets nothing: in noise, it would repeat itself. "GPUs" after "GPU" is still the
++        // first one.
++        let again = self.said.iter().any(|s| s.0 == term && now < s.1) && (begins || !was_complete || before != term);
++        let withheld = if begins { 0.0 } else { self.withheld };
++        let mut gain;
++        (gain, next.withheld) = if bonus < 0.0 {
++            // the term does not go on: only what was given is taken back
++            ((bonus + withheld).min(0.0), 0.0)
++        } else if again || logp < ctx.floor() {
++            (0.0, withheld + bonus)
++        } else {
++            (bonus, withheld)
++        };
++        if complete {
++            if again && next.withheld < all {
++                // it could still have become another term, so it got something
++                gain -= all - next.withheld;
++                next.withheld = all;
++            }
++            let at = self.said.iter().position(|s| s.0 == term).unwrap_or(self.said.len() - 1);
++            next.said.copy_within(..at, 1);
++            next.said[0] = (term, now + ctx.pause());
++        }
++        next.open = (ctx.finish(next.state) + next.withheld).min(0.0);
++        (gain, next)
++    }
++}
++
+ /// One beam-search hypothesis: decoder state, total log-probability, tokens, context graph state.
+ #[derive(Clone)]
+ pub struct Hyp {
+@@ -1310,7 +1360,30 @@
+     logp: f32,
+     toks: Vec<Token>,
+     pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
+-    ctx: u16,      // Aho-Corasick context biasing state (0 when unused)
++    terms: Progress,
++}
++
++impl Hyp {
++    /// How likely it is without a bonus for a term that is not complete. A search that only follows the best ones with
++    /// this bonus can lose the rest of a sentence: after "New York", it would rather write nothing at all than give up
++    /// "New York Times". So the best one without it is always followed as well.
++    fn fair(&self) -> f32 {
++        self.logp + self.terms.open
++    }
++
++    /// Adds this hypothesis to the list. If the same text is there already, both become one (log-add), with the times
++    /// and probabilities of the likelier one.
++    fn merge_into(mut self, list: &mut Vec<Hyp>) {
++        let same = |o: &&mut Hyp| o.toks.len() == self.toks.len() && o.toks.iter().zip(&self.toks).all(|(a, b)| a.id == b.id);
++        if let Some(o) = list.iter_mut().find(same) {
++            if self.logp > o.logp {
++                core::mem::swap(o, &mut self);
++            }
++            o.logp += (1.0 + exp(self.logp - o.logp)).ln();
++        } else {
++            list.push(self);
++        }
++    }
+ }
+ 
+ struct DecConv2 {
+@@ -1350,6 +1423,8 @@
+     /// "vad_off" text settings; default 0.5 / 0.35).
+     pub vad_on: f32,
+     pub vad_off: f32,
++    /// How much less likely it becomes at every step of the beam search that there is nothing, as a log-probability.
++    pub eager: f32,
+ }
+ 
+ /// A language of the model: its code and how its text is written, all from the model file (TZF3: "lang.K" = code,
+@@ -1471,7 +1546,13 @@
+     /// later.
+     #[cold]
+     pub fn from_bytes(b: &[u8]) -> Result<Model, &'static str> {
+-        Self::from_tensors(Tensors::parse(b)?)
++        Self::from_tensors(Tensors::parse(b)?, true)
++    }
++
++    /// Only the decoder, for a host that runs the encoder itself. The file may lack the tensors of the encoder.
++    #[cold]
++    pub fn decoder_from_bytes(b: &[u8]) -> Result<Model, &'static str> {
++        Self::from_tensors(Tensors::parse(b)?, false)
+     }
+ 
+     /// Load a `.tzf` model directly from disk, reading one tensor at a time (~1 MiB scratch buffer)
+@@ -1480,16 +1561,20 @@
+     #[cold]
+     pub fn from_file(path: &std::path::Path) -> Result<Model, &'static str> {
+         let file = std::fs::File::open(path).map_err(|_| "model file: cannot open")?;
+-        Self::from_tensors(Tensors::parse_file(file)?)
++        Self::from_tensors(Tensors::parse_file(file)?, true)
+     }
+ 
+     #[cold]
+-    fn from_tensors(mut w: Tensors<'_>) -> Result<Model, &'static str> {
++    fn from_tensors(mut w: Tensors<'_>, encoder: bool) -> Result<Model, &'static str> {
+         let left = w.c("left_context", 0, 1024)?;
+         let chunk = w.c("chunk", 1, 512)?;
+         let context = w.c("context", 1, 16)?;
+         let is_zap = w.text.get("arch").map(String::as_str) == Some("zapformer") || w.cfg.get("arch") == Some(&1);
+-        let (embed, stacks, out_down, zap, d0, enc_dim, pos_dim) = if is_zap {
++        let (embed, stacks, out_down, zap, d0, enc_dim, pos_dim) = if !encoder {
++            let dims = (0..w.c("n_stacks", 1, 16)?).map(|s| w.c(&crate::compat::cat_idx("encoder_dim.", s, ""), 4, 4096)).collect::<R<Vec<_>>>()?;
++            let out = if is_zap { dims[0] * w.c("output_downsampling_factor", 1, 16)? } else { dims.iter().copied().max().unwrap_or(0) };
++            (None, Vec::new(), Vec::new(), None, dims[0], out, 0usize)
++        } else if is_zap {
+             let z = crate::zapformer::ZapEncoder::load(&mut w)?;
+             let (d0, enc_dim) = (z.d0, z.enc_dim);
+             (None, Vec::new(), Vec::new(), Some(z), d0, enc_dim, 0usize)
+@@ -1788,6 +1873,7 @@
+             langs,
+             vad_on,
+             vad_off,
++            eager: 0.0,
+         })
+     }
+ 
+@@ -2127,6 +2213,11 @@
+         crate::context::ContextGraph::from_sources(&self.pieces, ids, sources, score)
+     }
+ 
++    /// The tokens that a language can write.
++    pub fn ids(&self, lang: usize) -> &[u32] {
++        &self.joiner.out[lang].1
++    }
++
+     /// Build a per-language context biasing graph from explicit hotword phrases.
+     pub fn build_context_phrases(&self, lang: usize, phrases: &[&str], score: f32) -> Option<crate::context::ContextGraph> {
+         let (_, ids) = self.joiner.out.get(lang)?;
+@@ -2144,7 +2235,7 @@
+         hyps: &mut Vec<Hyp>,
+         frame0: u32,
+         beam: usize,
+-        ctx: Option<&crate::context::ContextGraph>,
++        ctx: Option<&dyn Bias>,
+     ) {
+         for h in hyps.iter_mut() {
+             self.ensure_lang(&mut h.dec, lang);
+@@ -2154,23 +2245,36 @@
+         let (out, ids) = &self.joiner.out[lang];
+         let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // (score, hyp, output index, token logp)
+         let mut pend: Vec<u32> = Vec::with_capacity(beam);
++        let mut extra: Vec<f32> = Vec::new(); // what the context adds to every token
+         for i in 0..t {
+             cand.clear();
+             let nh = hyps.len();
+             let hrows = self.joint_rows(&ep, i, &hyps.iter().map(|h| &h.dec).collect::<Vec<_>>());
+             let lg = out.apply(&hrows, nh);
+             let vn = lg.len() / nh;
++            let mut fair = (f32::NEG_INFINITY, 0, 0, 0.0); // the best one without the bonus for a term that is not complete
+             for (hi, hy) in hyps.iter().enumerate() {
++                if let Some(cg) = ctx {
++                    cg.row(hy.terms.state, &mut extra);
++                }
+                 let logit = &lg[hi * vn..(hi + 1) * vn];
+                 let m = logit.iter().cloned().fold(f32::MIN, f32::max);
+                 let lse = crate::kernels::log_sum_exp(logit, m);
+                 for (k, &v) in logit.iter().enumerate() {
+                     let mut score = hy.logp + v - lse;
+-                    if let Some(cg) = ctx {
+-                        let id = ids[k];
+-                        if id != 0 {
+-                            score += cg.delta(hy.ctx, id);
++                    if ids[k] == 0 {
++                        score -= self.eager;
++                    }
++                    if score + hy.terms.open > fair.0 {
++                        fair = (score + hy.terms.open, hi, k, v - lse);
++                    }
++                    if let Some(cg) = ctx.filter(|_| ids[k] != 0) {
++                        let bonus = extra[ids[k] as usize];
++                        // only a closer look if it could be enough
++                        if cand.len() == beam && score + bonus + hy.terms.withheld <= cand.last().unwrap().0 {
++                            continue;
+                         }
++                        score += hy.terms.follow(cg, ids[k], bonus, v - lse, frame0 + i as u32).0;
+                     }
+                     if cand.len() < beam || score.total_cmp(&cand.last().unwrap().0).is_gt() {
+                         let pos = cand.iter().position(|c| score.total_cmp(&c.0).is_gt()).unwrap_or(cand.len());
+@@ -2181,6 +2285,13 @@
+                     }
+                 }
+             }
++            if let Some(cg) = ctx.filter(|_| !cand.iter().any(|c| (c.1, c.2) == (fair.1, fair.2))) {
++                let (_, hi, k, lp) = fair;
++                let hy = &hyps[hi];
++                cg.row(hy.terms.state, &mut extra);
++                let gain = if ids[k] == 0 { -self.eager } else { hy.terms.follow(cg, ids[k], extra[ids[k] as usize], lp, frame0 + i as u32).0 };
++                *cand.last_mut().unwrap() = (hy.logp + lp + gain, hi, k, lp);
++            }
+             let n = cand.len();
+             let mut next: Vec<Hyp> = Vec::with_capacity(n);
+             for &(score, hi, k, lp) in &cand {
+@@ -2189,17 +2300,13 @@
+                 hy.logp = score;
+                 if id != 0 {
+                     if let Some(cg) = ctx {
+-                        hy.ctx = cg.step(hy.ctx, id).0;
++                        cg.row(hy.terms.state, &mut extra);
++                        hy.terms = hy.terms.follow(cg, id, extra[id as usize], lp, frame0 + i as u32).1;
+                     }
+                     hy.toks.push(Token { id, frame: frame0 + i as u32, logp: lp });
+                     hy.pending = true;
+                 }
+-                if let Some(o) = next.iter_mut().find(|o| o.toks.len() == hy.toks.len() && o.toks.iter().zip(&hy.toks).all(|(a, b)| a.id == b.id)) {
+-                    let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
+-                    o.logp = a + (1.0 + exp(b - a)).ln();
+-                } else {
+-                    next.push(hy);
+-                }
++                hy.merge_into(&mut next);
+             }
+             pend.clear();
+             pend.extend(next.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id));
+@@ -2216,7 +2323,7 @@
+         t: usize,
+         lang: usize,
+         beam: usize,
+-        ctx: Option<&crate::context::ContextGraph>,
++        ctx: Option<&dyn Bias>,
+     ) -> Vec<Token> {
+         let ep = self.joiner.enc.apply(enc, t);
+         let mut ihc = IhCache::default();
+@@ -2227,16 +2334,6 @@
+             dst.clear();
+             dst.extend(v.iter().map(|x| x - lse));
+         };
+-        let same = |a: &Hyp, b: &Hyp| a.toks.len() == b.toks.len() && a.toks.iter().zip(&b.toks).all(|(x, y)| x.id == y.id);
+-        // merge `hy` into `list` (log-add on equal text)
+-        let push = |list: &mut Vec<Hyp>, hy: Hyp| {
+-            if let Some(o) = list.iter_mut().find(|o| same(o, &hy)) {
+-                let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
+-                o.logp = a + (1.0 + exp(b - a)).ln();
+-            } else {
+-                list.push(hy);
+-            }
+-        };
+         let mut buckets: Vec<Vec<Hyp>> = (0..t).map(|_| Vec::new()).collect();
+         let mut done: Vec<Hyp> = Vec::new();
+         if t == 0 {
+@@ -2246,6 +2343,7 @@
+         let mut ld: Vec<f32> = Vec::new();
+         let mut pend: Vec<u32> = Vec::with_capacity(beam);
+         let mut top: Vec<(f32, usize)> = Vec::with_capacity(beam + 1);
++        let mut extra: Vec<f32> = Vec::new(); // what the context adds to every token
+         let mut cand: Vec<(f32, usize, usize)> = Vec::with_capacity(beam + 1);
+         buckets[0] = self.start_beam(lang);
+         for i in 0..t {
+@@ -2264,6 +2362,10 @@
+                     }
+                     cur.swap(j, best);
+                 }
++                let fair = (0..cur.len()).fold(0, |a, j| if cur[j].fair().total_cmp(&cur[a].fair()).is_gt() { j } else { a });
++                if fair >= keep {
++                    cur.swap(keep - 1, fair);
++                }
+                 cur.truncate(keep);
+                 {  // decoder step for the survivors only, as one batch
+                     pend.clear();
+@@ -2280,15 +2382,25 @@
+                 for (hi, hy) in cur.iter().enumerate() {
+                     lsm_into(&lgall[hi * vn..(hi + 1) * vn], &mut lt);
+                     lsm_into(&ldall[hi * dn..(hi + 1) * dn], &mut ld);
++                    if let Some(cg) = ctx {
++                        cg.row(hy.terms.state, &mut extra);
++                    }
+                     // this hypothesis' best `beam` (token, duration) pairs
+                     let kk = beam.min(lt.len());
+                     top.clear();
++                    let mut own = (f32::NEG_INFINITY, 0); // what the model would write without the context
+                     for (idx, &val) in lt.iter().enumerate() {
+-                        let biased = if let Some(cg) = ctx {
+-                            let id = ids[idx];
+-                            if id != 0 { val + cg.delta(hy.ctx, id) } else { val }
+-                        } else {
+-                            val
++                        let id = ids[idx];
++                        let plain = if id == 0 { val - self.eager } else { val };
++                        if plain > own.0 {
++                            own = (plain, idx);
++                        }
++                        let biased = match ctx {
++                            _ if id == 0 => plain,
++                            // only a closer look if it could be enough
++                            Some(_) if top.len() == kk && val + extra[id as usize] + hy.terms.withheld <= top.last().unwrap().0 => continue,
++                            Some(cg) => val + hy.terms.follow(cg, id, extra[id as usize], val, i as u32).0,
++                            None => val,
+                         };
+                         if top.len() < kk || biased > top.last().unwrap().0 {
+                             let pos = top.iter().position(|&(v, _)| biased > v).unwrap_or(top.len());
+@@ -2298,6 +2410,11 @@
+                             }
+                         }
+                     }
++                    let own = own.1;
++                    if let Some(cg) = ctx.filter(|_| !top.iter().any(|t| t.1 == own)) {
++                        let gain = if ids[own] == 0 { -self.eager } else { hy.terms.follow(cg, ids[own], extra[ids[own] as usize], lt[own], i as u32).0 };
++                        *top.last_mut().unwrap() = (lt[own] + gain, own);
++                    }
+                     cand.clear();
+                     for &(biased, k) in &top {
+                         for (d, &l) in ld.iter().enumerate() {
+@@ -2314,23 +2431,29 @@
+                             }
+                         }
+                     }
++                    if !cand.iter().any(|c| c.1 == own) {
++                        let from = if ids[own] == 0 { 1 } else { 0 };
++                        let d = (from..ld.len()).fold(from, |a, d| if ld[d] > ld[a] { d } else { a });
++                        let biased = top.iter().find(|t| t.1 == own).unwrap().0;
++                        *cand.last_mut().unwrap() = (hy.logp + biased + ld[d], own, d);
++                    }
+                     for &(score, k, d) in &cand {
+                         let id = ids[k];
+                         let mut nh = hy.clone();
+                         nh.logp = score;
+                         if id != 0 {
+                             if let Some(cg) = ctx {
+-                                nh.ctx = cg.step(nh.ctx, id).0;
++                                nh.terms = hy.terms.follow(cg, id, extra[id as usize], lt[k], i as u32).1;
+                             }
+                             nh.toks.push(Token { id, frame: i as u32, logp: lt[k] });
+                             nh.pending = true;
+                         }
+                         if d == 0 {
+-                            push(&mut stay, nh);
++                            nh.merge_into(&mut stay);
+                         } else if i + d >= t {
+-                            push(&mut done, nh);
++                            nh.merge_into(&mut done);
+                         } else {
+-                            push(&mut buckets[i + d], nh);
++                            nh.merge_into(&mut buckets[i + d]);
+                         }
+                     }
+                 }
+@@ -2342,19 +2465,17 @@
+                     self.advance(&mut hy.dec, id);
+                     hy.pending = false;
+                 }
+-                if i + 1 >= t { push(&mut done, hy) } else { push(&mut buckets[i + 1], hy) }
++                hy.merge_into(if i + 1 >= t { &mut done } else { &mut buckets[i + 1] })
+             }
+         }
+-        if let Some(cg) = ctx {
+-            for h in &mut done {
+-                h.logp += cg.finalize(h.ctx);
+-            }
++        for h in &mut done {
++            h.logp = h.fair();
+         }
+         Model::best(&done)
+     }
+ 
+     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
+-        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, ctx: 0 }]
++        vec![Hyp { dec: Decoding::new(self, lang), logp: 0.0, toks: Vec::new(), pending: false, terms: Progress::default() }]
+     }
+ 
+     fn best(hyps: &[Hyp]) -> Vec<Token> {
+@@ -2407,7 +2528,7 @@
+     /// this thread alone (the encoder still on all): its steps are small, and the other threads sleep through it
+     /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
+     /// results either way.
+-    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
++    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, ctx: Option<&dyn Bias>) -> Vec<Token> {
+         match self.encode_audio(audio, lang) {
+             Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, ctx),
+             None => Vec::new(),
+@@ -2425,7 +2546,7 @@
+     }
+ 
+     /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
+-    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&crate::context::ContextGraph>) -> Vec<Token> {
++    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, ctx: Option<&dyn Bias>) -> Vec<Token> {
+         let search = || {
+             if beam > 1 {
+                 if let Some(dur) = &self.dur {
+@@ -2433,10 +2554,8 @@
+                 }
+                 let mut hyps = self.start_beam(lang);
+                 self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam, ctx);
+-                if let Some(cg) = ctx {
+-                    for h in &mut hyps {
+-                        h.logp += cg.finalize(h.ctx);
+-                    }
++                for h in &mut hyps {
++                    h.logp = h.fair();
+                 }
+                 return Model::best(&hyps);
+             }
+@@ -2733,6 +2852,65 @@
+         assert!(vad_thresholds(&map(&[("vad_off", "bad")])).is_err());
+     }
+ 
++    /// Goes through tokens, each with how likely the model finds it, a second (25 frames) being the pause. Returns what
++    /// the context added in total.
++    fn biased(terms: &[&str], tokens: &[(&str, f32)], frames: u32) -> f32 {
++        let pieces: Vec<String> = ["<blk>", "▁gpu", "s", "▁java", "q", "cript", "▁pa", "ul", "▁paul", "▁ann", "a", "▁x", "<end>", "▁play", "station", "▁station", "▁", ","]
++            .iter()
++            .chain("gpujavscritlnyo".split("").filter(|c| !c.is_empty()).collect::<Vec<_>>().iter())
++            .map(|s| String::from(*s))
++            .collect();
++        let ids: Vec<u32> = (1..pieces.len() as u32).collect();
++        let bonus = crate::terms::Bonus { first: 1.0, next: 1.0, deeper: 0.0, floor: -6.0, pause: 25 };
++        let graph = crate::terms::Terms::new(&pieces, &ids, terms, true, true, bonus).unwrap();
++        let (mut at, mut sum, mut row) = (Progress::default(), 0.0, Vec::new());
++        for (k, &(token, logp)) in tokens.iter().enumerate() {
++            let id = pieces.iter().position(|p| p == token).unwrap() as u32;
++            graph.row(at.state, &mut row);
++            let (gain, next) = at.follow(&graph, id, row[id as usize], logp, k as u32 * frames);
++            (at, sum) = (next, sum + gain);
++        }
++        ((sum + at.open) * 1e3).round() / 1e3
++    }
++
++    #[test]
++    fn a_bonus_is_taken_back_only_if_it_was_given() {
++        let all = biased(&["paul"], &[("▁pa", -1.0), ("ul", -1.0)], 1);
++        assert!(all > 0.0);
++        assert_eq!(biased(&["paul"], &[("▁pa", -1.0), ("▁x", -1.0)], 1), 0.0);
++        // an unlikely token gets nothing, so nothing is taken back later
++        assert_eq!(biased(&["paul"], &[("▁pa", -7.0), ("▁x", -1.0)], 1), 0.0);
++        let half = biased(&["paul"], &[("▁pa", -7.0), ("ul", -1.0)], 1);
++        assert!(half > 0.0 && half < all);
++        // "ul" was given, "▁pa" was not, and it does not become "paula"
++        assert_eq!(biased(&["paul"], &[("▁pa", -7.0), ("ul", -1.0), ("a", -1.0)], 1), 0.0);
++    }
++
++    #[test]
++    fn a_term_that_was_there_just_now_gets_nothing() {
++        let one = biased(&["paul"], &[("▁paul", -1.0)], 1);
++        let many = ["▁paul"; 6].map(|p| (p, -1.0));
++        assert_eq!(biased(&["paul"], &many, 1), one);
++        assert_eq!(biased(&["paul"], &["▁pa", "ul"].repeat(4).iter().map(|p| (*p, -1.0)).collect::<Vec<_>>(), 1), one);
++        // the beginning could also be another term
++        assert_eq!(biased(&["paul", "paul station"], &many, 1), one);
++        assert_eq!(biased(&["paul", "paul station"], &["▁pa", "ul"].repeat(4).iter().map(|p| (*p, -1.0)).collect::<Vec<_>>(), 1), one);
++        // two of them in turns
++        assert_eq!(biased(&["paul", "ann"], &["▁paul", "▁ann"].repeat(4).iter().map(|p| (*p, -1.0)).collect::<Vec<_>>(), 1), one + biased(&["ann"], &[("▁ann", -1.0)], 1));
++        // after a second, it is a new one
++        assert_eq!(biased(&["paul"], &many, 25), 6.0 * one);
++    }
++
++    #[test]
++    fn more_letters_are_not_a_new_term() {
++        let one = biased(&["gpu"], &[("▁gpu", -1.0)], 1);
++        for tokens in [&["▁gpu", "s"][..], &["▁gpu", "<end>"], &["▁gpu", "s", ",", "▁x"]] {
++            assert_eq!(biased(&["gpu"], &tokens.iter().map(|p| (*p, -1.0)).collect::<Vec<_>>(), 1), one, "{tokens:?}");
++        }
++        let script: Vec<(&str, f32)> = ["▁java", "s", "cript"].map(|p| (p, -1.0)).into();
++        assert_eq!(biased(&["java", "javascript"], &script, 1), biased(&["javascript"], &script, 1));
++    }
++
+     #[test]
+     fn zapformer_rejects_corrupt_files() {
+         assert!(Model::from_bytes(&[]).is_err());
+--- a/src/recognizer.rs
++++ b/src/recognizer.rs
+@@ -0,0 +1,68 @@
++//! Added by Tabtitles in December 2026: speech in, text out, for a host that has its own voice detector, and maybe its
++//! own encoder on the GPU.
++
++use alloc::string::String;
++use alloc::vec::Vec;
++
++use crate::DEFAULT_BEAM;
++use crate::fbank::Fbank;
++use crate::model::{Model, Token};
++use crate::terms::{Bias, Bonus, Terms, has_fixed_words, has_spaces};
++use crate::text::{balance_quotes, cap, show_quotes, words};
++
++pub struct Recognizer {
++    model: Model,
++    /// What the speaker will probably say, for every language.
++    terms: Vec<Option<Terms>>,
++}
++
++impl Recognizer {
++    /// `file`: the contents of a .tzf file. Without the encoder, only `features` and `decode` work.
++    pub fn load(file: &[u8], encoder: bool) -> Result<Recognizer, &'static str> {
++        let model = if encoder { Model::from_bytes(file)? } else { Model::decoder_from_bytes(file)? };
++        let terms = model.langs.iter().map(|_| None).collect();
++        Ok(Recognizer { model, terms })
++    }
++
++    fn lang(&self, lang: &str) -> Result<usize, String> {
++        let codes: Vec<&str> = self.model.langs.iter().map(|l| l.code.as_str()).collect();
++        crate::one_lang(&codes, lang)
++    }
++
++    /// Terms to prefer from now on, in one language. Returns those that the model cannot write, and those that are common
++    /// words in lower case.
++    pub fn expect(&mut self, lang: &str, terms: &[&str], bonus: Bonus) -> Result<(Vec<String>, Vec<String>), String> {
++        let k = self.lang(lang)?;
++        let code = &self.model.langs[k].code;
++        let made = Terms::new(&self.model.pieces, self.model.ids(k), terms, has_spaces(code), has_fixed_words(code), bonus);
++        let special = made.as_ref().map(|t| (t.unknown.clone(), t.ordinary.clone())).unwrap_or_default();
++        self.terms[k] = made;
++        Ok(special)
++    }
++
++    /// What the encoder reads: 80 numbers for every 10 ms (16 kHz).
++    pub fn features(audio: &[f32]) -> Vec<f32> {
++        Fbank::new().frames(audio, 0, Fbank::num_frames(audio.len()))
++    }
++
++    /// What the encoder makes of the features.
++    pub fn encode(&self, features: &[f32], lang: &str) -> Result<Vec<f32>, String> {
++        let frames = features.len() / 80;
++        Ok(if frames < 16 { Vec::new() } else { self.model.encode_full(features, frames, self.lang(lang)?).0 })
++    }
++
++    /// The text of one utterance, from the output of the encoder, and how sure the model is of its tokens on average, as
++    /// a log-probability. `eager`: how much less likely it becomes at every step that there is nothing. Without it, the
++    /// model often leaves out a quick "yeah" between longer sentences.
++    pub fn decode(&mut self, encoded: &[f32], lang: &str, eager: f32) -> Result<(String, f32), String> {
++        let lang = self.lang(lang)?;
++        let model = &mut self.model;
++        model.eager = eager;
++        let bias = self.terms[lang].as_ref().map(|t| t as &dyn Bias);
++        let tokens: Vec<Token> = model.search(encoded, encoded.len() / 512, lang, DEFAULT_BEAM, false, bias);
++        crate::pool::clear();
++        let sureness = tokens.iter().map(|t| t.logp).sum::<f32>() / tokens.len().max(1) as f32;
++        let texts: Vec<String> = balance_quotes(words(&model.pieces, &tokens, 0.0)).into_iter().map(|w| show_quotes(w.w, &model.langs[lang])).collect();
++        Ok((cap(&texts.join(" ")), sureness))
++    }
++}
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -363,7 +363,7 @@
+         // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
+         // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
+         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
+-        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref());
++        let tk = self.m.asr.full(&x, self.lang, beam, true, self.ctx_graph.as_ref().map(|g| g as &dyn crate::terms::Bias));
+         let secs = match (t0, self.now()) {
+             (Some(a), Some(b)) => b - a,
+             _ => x.len() as f64 / SR as f64 * self.opt.decode_rtf as f64,
+--- a/src/terms.rs
++++ b/src/terms.rs
+@@ -0,0 +1,550 @@
++//! Terms that the speaker will probably use: names, products, jargon. The beam search prefers texts that contain them.
++//! Added by Tabtitles in December 2026.
++//!
++//! TinyASR's own context graph compares tokens: a term counts only if the model splits it into exactly the tokens that
++//! the graph has, and only after a word-start mark, which Japanese has once per utterance. This one follows terms letter
++//! by letter, whatever tokens they come in. Upper and lower case are the same, and so are hyphens and spaces.
++//!
++//! The bonus belongs to the letters: after the same letters, it is the same for every split. A text that begins like a
++//! term and goes on differently gives all of it back.
++
++use alloc::collections::{BTreeMap, VecDeque};
++use alloc::string::String;
++use alloc::vec::Vec;
++
++#[derive(Clone, Debug, Default)]
++struct Node {
++    edges: Vec<(char, u32)>,
++    /// The longest other beginning of a term that the letters so far end with.
++    fail: u32,
++    /// All of the bonus up to here.
++    all: f32,
++    /// What it means for the bonus if nothing goes on from here: before a letter, and before anything else.
++    drop: [f32; 2],
++    /// A term is complete here.
++    end: bool,
++    /// The term that is complete here, or the only one that this can become. Zero if there are several.
++    term: u32,
++}
++
++#[derive(Clone, Debug)]
++pub struct Terms {
++    nodes: Vec<Node>,
++    /// The letters of every token, and the tokens by their first letter.
++    letters: Vec<Vec<char>>,
++    starting: BTreeMap<char, Vec<u32>>,
++    /// What every token adds if no term has begun.
++    fresh: Vec<f32>,
++    /// Whether there are spaces between words. If so, a term can only begin where a word begins.
++    spaces: bool,
++    /// Whether a term only counts if the word ends with it. Otherwise, "Brough" would also help "Broughff".
++    whole: bool,
++    floor: f32,
++    pause: u32,
++    /// Terms that the model cannot write, because it does not know one of their letters.
++    pub unknown: Vec<String>,
++    /// Terms that are common words in lower case, such as "Will" and "REST".
++    pub ordinary: Vec<String>,
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct Bonus {
++    /// For the first token of a term, as a log-probability.
++    pub first: f32,
++    /// The k-th token gets `first * (next + deeper * ln k)`.
++    pub next: f32,
++    pub deeper: f32,
++    /// A token only gets it if the model itself finds it at least this likely, as a log-probability. Without this limit,
++    /// noise becomes "Paul Paul Paul".
++    pub floor: f32,
++    /// So many frames (40 ms) after a term, the same one gets nothing. Otherwise it can repeat itself in unclear sound.
++    pub pause: u32,
++}
++
++/// What the beam search asks about the text so far. State 0 is the beginning.
++pub trait Bias {
++    /// What every token of the vocabulary would add to the log-probability in this state, by its number.
++    fn row(&self, state: u32, out: &mut Vec<f32>);
++    /// The state after a token that is not blank.
++    fn next(&self, state: u32, id: u32) -> u32;
++    /// What is added at the end of the utterance.
++    fn finish(&self, state: u32) -> f32;
++    /// Tokens that the model itself finds less likely than this get nothing.
++    fn floor(&self) -> f32 {
++        f32::NEG_INFINITY
++    }
++    /// So many frames after a term, the same one gets nothing.
++    fn pause(&self) -> u32 {
++        0
++    }
++    /// The term that this state is a part of, if there is only one (otherwise zero), whether it is complete, and all of
++    /// its bonus so far.
++    fn place(&self, _state: u32) -> (u32, bool, f32) {
++        (0, false, 0.0)
++    }
++}
++
++/// Whether the language puts spaces between words. Without them, a term can begin anywhere.
++pub fn has_spaces(lang: &str) -> bool {
++    !matches!(lang.split(['-', '_']).next().unwrap_or(""), "ja" | "zh" | "yue" | "th" | "lo" | "km" | "my")
++}
++
++/// Whether words of the language usually look the same in every sentence. In others, such as Russian, they have many
++/// endings, so what follows a term does not matter there.
++pub fn has_fixed_words(lang: &str) -> bool {
++    matches!(lang.split(['-', '_']).next().unwrap_or(""), "en" | "es" | "it" | "pt" | "fr" | "de" | "nl" | "da" | "no" | "sv" | "af" | "vi" | "id" | "ms")
++}
++
++/// As terms are compared. None: it does not matter whether this is there.
++fn fold(c: char, spaces: bool) -> Option<char> {
++    match c {
++        '▁' | ' ' | '\u{3000}' | '-' | '‐' | '‑' | '–' | '—' | '・' | '･' | '_' | '/' => spaces.then_some(' '),
++        '’' | '‘' | '`' | '´' => Some('\''),
++        c => c.to_lowercase().next(),
++    }
++}
++
++impl Terms {
++    pub fn new(pieces: &[String], ids: &[u32], phrases: &[&str], spaces: bool, whole: bool, bonus: Bonus) -> Option<Terms> {
++        let usable = |id: u32| id != 0 && id != crate::text::EOU_TOKEN && pieces.get(id as usize).is_some_and(|p| !p.is_empty() && !p.starts_with('<'));
++        let ids: Vec<u32> = ids.iter().copied().filter(|&id| usable(id)).collect();
++        let mut letters = vec![Vec::new(); pieces.len()];
++        let mut starting: BTreeMap<char, Vec<u32>> = BTreeMap::new();
++        for &id in &ids {
++            letters[id as usize] = pieces[id as usize].chars().filter_map(|c| fold(c, spaces)).collect();
++            if let Some(&c) = letters[id as usize].first() {
++                starting.entry(c).or_default().push(id);
++            }
++        }
++        let mut t = Terms { nodes: vec![Node::default()], letters, starting, fresh: Vec::new(), spaces, whole, floor: bonus.floor, pause: bonus.pause, unknown: Vec::new(), ordinary: Vec::new() };
++        let tokens = Tokens::new(pieces, &ids);
++        for (k, &phrase) in phrases.iter().enumerate() {
++            let phrase = phrase.trim();
++            if phrase.is_empty() {
++                continue;
++            }
++            match tokens.split(phrase, spaces) {
++                Some(split) => {
++                    // the model has short ways to write common words
++                    if !phrase.contains(char::is_whitespace) && tokens.word(&phrase.to_lowercase(), spaces, spaces).is_some_and(|w| w.len() <= 2) {
++                        t.ordinary.push(phrase.into());
++                    }
++                    t.insert(&split, spaces, bonus, k as u32 + 1);
++                }
++                None => t.unknown.push(phrase.into()),
++            }
++        }
++        if t.nodes.len() == 1 {
++            return if t.unknown.is_empty() { None } else { Some(t) };
++        }
++        t.connect();
++        t.name();
++        t.fresh = (0..pieces.len()).map(|id| if t.letters[id].is_empty() { 0.0 } else { t.walk(0, id as u32).1 }).collect();
++        Some(t)
++    }
++
++    /// `split`: the tokens that the model would usually write.
++    fn insert(&mut self, split: &[String], spaces: bool, bonus: Bonus, term: u32) {
++        let mut at = 0u32;
++        let mut before = 0.0;
++        for (k, piece) in split.iter().enumerate() {
++            let gain = bonus.first * if k == 0 { 1.0 } else { bonus.next + bonus.deeper * crate::kernels::ln((k + 1) as f32) };
++            let folded: Vec<char> = piece.chars().filter_map(|c| fold(c, spaces)).collect();
++            for (i, &c) in folded.iter().enumerate() {
++                let next = self.follow(at, c);
++                // a word start alone is no reason for a bonus: every word has it
++                let share = if at == 0 && c == ' ' { 0.0 } else { (i + 1) as f32 / folded.len() as f32 };
++                let node = &mut self.nodes[next as usize];
++                node.all = node.all.max(before + gain * share);
++                at = next;
++            }
++            before += gain;
++        }
++        if at != 0 {
++            self.nodes[at as usize].end = true;
++            self.nodes[at as usize].term = term;
++            // "iPhones" is as good as "iPhone"
++            if self.whole {
++                let all = self.nodes[at as usize].all;
++                let n = self.follow(at, 's');
++                let node = &mut self.nodes[n as usize];
++                node.all = node.all.max(all);
++                node.end = true;
++                node.term = term;
++            }
++        }
++    }
++
++    /// The node after this letter, which is made if there is none.
++    fn follow(&mut self, at: u32, c: char) -> u32 {
++        self.edge(at, c).unwrap_or_else(|| {
++            self.nodes.push(Node::default());
++            let n = self.nodes.len() as u32 - 1;
++            self.nodes[at as usize].edges.push((c, n));
++            n
++        })
++    }
++
++    /// Finds out which term every beginning can only become. The nodes after a node have higher numbers.
++    fn name(&mut self) {
++        let mut only = vec![0u32; self.nodes.len()];
++        for at in (0..self.nodes.len()).rev() {
++            let node = &self.nodes[at];
++            let mut term = node.end.then_some(node.term);
++            for &(_, next) in &node.edges {
++                let below = only[next as usize];
++                term = Some(if term.is_none_or(|t| t == below) { below } else { 0 });
++            }
++            only[at] = term.unwrap_or(0);
++            if !node.end {
++                self.nodes[at].term = only[at];
++            }
++        }
++    }
++
++    /// Finds out for every node where to look next if the text goes on differently, and what that takes back.
++    fn connect(&mut self) {
++        // What stays, because a term was complete on the way: before a letter, and before anything else.
++        let mut done = vec![[0.0f32; 2]; self.nodes.len()];
++        let mut queue: VecDeque<(u32, f32)> = self.nodes[0].edges.iter().map(|e| (e.1, 0.0)).collect();
++        while let Some((u, kept)) = queue.pop_front() {
++            let Node { fail, all, .. } = self.nodes[u as usize];
++            for (l, letter) in [true, false].into_iter().enumerate() {
++                let stays = if self.stands(u, letter) { all } else { done[fail as usize][l].max(kept) };
++                done[u as usize][l] = stays;
++                self.nodes[u as usize].drop[l] = stays - all;
++            }
++            for (c, v) in self.nodes[u as usize].edges.clone() {
++                let mut f = fail;
++                self.nodes[v as usize].fail = loop {
++                    if let Some(n) = self.edge(f, c) {
++                        break n;
++                    }
++                    if f == 0 {
++                        break 0;
++                    }
++                    f = self.nodes[f as usize].fail;
++                };
++                queue.push_back((v, done[u as usize][if c.is_alphanumeric() { 0 } else { 1 }]));
++            }
++        }
++    }
++
++    /// Whether a term is complete here if this follows.
++    #[inline]
++    fn stands(&self, at: u32, letter: bool) -> bool {
++        self.nodes[at as usize].end && !(self.whole && letter)
++    }
++
++    /// The change of the bonus from here to the shorter beginning that is tried next.
++    #[inline]
++    fn hop(&self, from: u32, letter: bool) -> f32 {
++        let l = if letter { 0 } else { 1 };
++        let old = &self.nodes[from as usize];
++        old.drop[l] - self.nodes[old.fail as usize].drop[l]
++    }
++
++    #[inline]
++    fn edge(&self, at: u32, c: char) -> Option<u32> {
++        self.nodes[at as usize].edges.iter().find(|e| e.0 == c).map(|e| e.1)
++    }
++
++    /// Where a token leads, and what it adds.
++    fn walk(&self, from: u32, id: u32) -> (u32, f32) {
++        let mut at = from;
++        let mut sum = 0.0;
++        for &c in &self.letters[id as usize] {
++            loop {
++                if let Some(n) = self.edge(at, c) {
++                    let (old, new) = (&self.nodes[at as usize], &self.nodes[n as usize]);
++                    sum += new.all - old.all;
++                    at = n;
++                    break;
++                }
++                if at == 0 {
++                    // A word can also begin after one of these. The apostrophe is a letter in Ukrainian.
++                    if self.spaces && (matches!(c, '"' | '“' | '„' | '«' | '(' | '¿' | '¡') || c == '\'' && self.whole) {
++                        at = self.edge(0, ' ').unwrap_or(0);
++                    }
++                    break;
++                }
++                sum += self.hop(at, c.is_alphanumeric());
++                at = self.nodes[at as usize].fail;
++            }
++        }
++        (at, sum)
++    }
++
++    /// The next state after a token that is not blank, and what it adds to the log-probability.
++    fn step(&self, state: u32, id: u32) -> (u32, f32) {
++        if self.letters.get(id as usize).is_none_or(|l| l.is_empty()) {
++            // the end of the utterance, or something that does not matter
++            return (state, 0.0);
++        }
++        self.walk(state, id)
++    }
++
++}
++
++impl Bias for Terms {
++    fn row(&self, state: u32, out: &mut Vec<f32>) {
++        out.clear();
++        if self.fresh.is_empty() {
++            out.resize(self.letters.len(), 0.0);
++            return;
++        }
++        out.extend_from_slice(&self.fresh);
++        if state == 0 {
++            return;
++        }
++        let drop = self.nodes[state as usize].drop;
++        for (o, l) in out.iter_mut().zip(&self.letters) {
++            if let Some(c) = l.first() {
++                *o += drop[if c.is_alphanumeric() { 0 } else { 1 }];
++            }
++        }
++        // only tokens with a letter that goes on from here, or from a shorter beginning, are different
++        let mut at = state;
++        while at != 0 {
++            for &(c, _) in &self.nodes[at as usize].edges {
++                for &id in self.starting.get(&c).map_or(&[][..], |v| v) {
++                    out[id as usize] = self.walk(state, id).1;
++                }
++            }
++            at = self.nodes[at as usize].fail;
++        }
++    }
++
++    fn next(&self, state: u32, id: u32) -> u32 {
++        self.step(state, id).0
++    }
++
++    fn floor(&self) -> f32 {
++        self.floor
++    }
++
++    fn pause(&self) -> u32 {
++        self.pause
++    }
++
++    fn place(&self, state: u32) -> (u32, bool, f32) {
++        let node = &self.nodes[state as usize];
++        (node.term, node.end, node.all)
++    }
++
++    /// An unfinished term gives back what it got.
++    fn finish(&self, state: u32) -> f32 {
++        self.nodes[state as usize].drop[1]
++    }
++}
++
++/// Splits terms into tokens as the model learned it: two neighbours that belong together are joined, the most common
++/// pair of the language first. Tokens are numbered in that order.
++struct Tokens<'a> {
++    by_text: BTreeMap<&'a str, u32>,
++}
++
++impl<'a> Tokens<'a> {
++    fn new(pieces: &'a [String], ids: &[u32]) -> Self {
++        let mut by_text = BTreeMap::new();
++        for &id in ids {
++            by_text.entry(pieces[id as usize].as_str()).or_insert(id);
++        }
++        Tokens { by_text }
++    }
++
++    /// None: the model cannot write it.
++    fn split(&self, phrase: &str, spaces: bool) -> Option<Vec<String>> {
++        let mut out = Vec::new();
++        for (i, word) in phrase.split_whitespace().enumerate() {
++            let usual = self.word(word, spaces || i > 0, spaces)?;
++            // "WHO" is three tokens, but the ordinary word "who" is only one, and must not get a bonus for three.
++            let capitals = !word.contains(char::is_lowercase);
++            let lower = self.word(&word.to_lowercase(), spaces || i > 0, spaces);
++            out.extend(lower.filter(|l| l.len() == 1 || capitals && l.len() < usual.len()).unwrap_or(usual));
++        }
++        Some(out)
++    }
++
++    /// One word. `start`: whether there is a space before it.
++    fn word(&self, word: &str, start: bool, spaces: bool) -> Option<Vec<String>> {
++        let known = |s: &str| self.by_text.contains_key(s);
++        let mut parts: Vec<String> = Vec::new();
++        if start {
++            parts.push("▁".into());
++        }
++        for c in word.chars() {
++            // what the model lacks may still exist in lower or upper case, or as a similar sign
++            let forms = [c.into(), c.to_lowercase().collect(), c.to_uppercase().collect()];
++            match (forms.into_iter().find(|form: &String| known(form)), fold(c, spaces)) {
++                (Some(form), _) => parts.push(form),
++                (None, Some(' ')) => parts.push("▁".into()),
++                (None, Some('\'')) if known("'") => parts.push("'".into()),
++                // without these it would be something else, but brackets and quotation marks do not matter
++                (None, Some(c)) if c.is_alphanumeric() || "#*@$%&+=~^|\\".contains(c) => return None,
++                (None, _) => {}
++            }
++        }
++        loop {
++            let best = (1..parts.len())
++                .filter_map(|k| {
++                    let mut joined = parts[k - 1].clone();
++                    joined.push_str(&parts[k]);
++                    self.by_text.get(joined.as_str()).map(|&id| (id, k, joined))
++                })
++                .min_by_key(|&(id, k, _)| (id, k));
++            let Some((_, k, joined)) = best else { break };
++            parts[k - 1] = joined;
++            parts.remove(k);
++        }
++        Some(parts)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const BONUS: Bonus = Bonus { first: 1.0, next: 1.0, deeper: 0.0, floor: -10.0, pause: 25 };
++
++    fn graph(pieces: &[&str], terms: &[&str], spaces: bool) -> (Terms, Vec<String>) {
++        let mut pieces: Vec<String> = ["<blk>"].iter().chain(pieces).map(|s| String::from(*s)).collect();
++        if pieces.len() > crate::text::EOU_TOKEN as usize {
++            pieces.insert(crate::text::EOU_TOKEN as usize, "<end>".into());
++        }
++        let ids: Vec<u32> = (1..pieces.len() as u32).collect();
++        (Terms::new(&pieces, &ids, terms, spaces, spaces, BONUS).unwrap(), pieces)
++    }
++
++    /// The whole bonus of a text, step by step, and that \`row\` says the same as \`step\`.
++    fn total(t: &Terms, pieces: &[String], text: &[&str]) -> f32 {
++        let (mut state, mut sum, mut row) = (0, 0.0, Vec::new());
++        for p in text {
++            t.row(state, &mut row);
++            for id in (1..pieces.len() as u32).filter(|&id| id != crate::text::EOU_TOKEN) {
++                assert!((row[id as usize] - t.step(state, id).1).abs() < 1e-5, "{text:?} {p} {id}");
++            }
++            let (next, gain) = t.step(state, pieces.iter().position(|q| q == p).unwrap() as u32);
++            state = next;
++            sum += gain;
++        }
++        sum + t.finish(state)
++    }
++
++    #[test]
++    fn any_split_and_any_case_count_the_same() {
++        let (t, p) = graph(&["▁k", "▁", "k", "u", "b", "e", "ub", "▁K", "▁ku", "be", "x", "s", ",", "▁x"], &["Kube"], true);
++        let whole = total(&t, &p, &["▁ku", "be"]);
++        assert!(whole > 1.0);
++        for split in [&["▁k", "ub", "e"][..], &["▁", "k", "u", "b", "e"], &["▁K", "u", "be"], &["x", "▁k", "ub", "e", "▁k"], &["▁k", "ub", "e", "s"], &["▁k", "ub", "e", ","], &["▁k", "ub", "e", "▁x"]] {
++            assert!((total(&t, &p, split) - whole).abs() < 1e-5, "{split:?}");
++        }
++        for other in [&["▁k", "ub"][..], &["▁k", "u", "x"], &["k", "ub", "e"], &["▁", "k", "x"], &["x", "k", "u", "b", "e"], &["▁k", "ub", "e", "x"], &["▁k", "ub", "e", "s", "x"]] {
++            assert!(total(&t, &p, other).abs() < 1e-5, "{other:?}");
++        }
++    }
++
++    #[test]
++    fn japanese_terms_begin_anywhere() {
++        let (t, p) = graph(&["▁", "の大", "学", "大", "院", "・", "▁学"], &["大学院", "学・院"], false);
++        assert!(total(&t, &p, &["▁", "の大", "学", "院"]) > 1.0);
++        assert!(total(&t, &p, &["大", "学", "・", "院"]) > 1.0);
++        assert!(total(&t, &p, &["の大", "学", "大"]).abs() < 1e-5);
++    }
++
++    #[test]
++    fn terms_inside_others() {
++        let (t, p) = graph(&["a", "b", "c", "d", "e", "x"], &["bc", "abcde", "abc", "cx"], false);
++        assert!((total(&t, &p, &["a", "b", "x"])).abs() < 1e-5);
++        assert!((total(&t, &p, &["a", "b", "c", "x"]) - 5.0).abs() < 1e-5, "abc and cx: {}", total(&t, &p, &["a", "b", "c", "x"]));
++        let (t, p) = graph(&["a", "b", "c", "d", "e", "x"], &["bc", "abcde"], false);
++        assert!((total(&t, &p, &["a", "b", "c", "x"]) - 2.0).abs() < 1e-5, "bc: {}", total(&t, &p, &["a", "b", "c", "x"]));
++        assert!((total(&t, &p, &["a", "b", "c"]) - 2.0).abs() < 1e-5);
++        assert!((total(&t, &p, &["a", "b", "c", "d", "e"]) - 5.0).abs() < 1e-5);
++    }
++
++    #[test]
++    fn whole_words() {
++        let mut p = vec!["▁new", "▁york", "▁times", "▁java", "script", "s", ".", "er", "▁a", "▁"];
++        p.extend("newyorktimjavscp".split("").filter(|c| !c.is_empty()));
++        let (t, p) = graph(&p, &["a new york", "new york times", "java", "javascript"], true);
++        let sum = |text: &[&str]| (total(&t, &p, text) * 1e3).round() / 1e3;
++        // as many as there are letters and word starts
++        assert_eq!(sum(&["▁java"]), 5.0);
++        assert_eq!(sum(&["▁java", "."]), 5.0);
++        assert_eq!(sum(&["▁java", "s", "▁new"]), 6.0); // as far as "javascript" goes
++        assert_eq!(sum(&["▁java", "script"]), 11.0);
++        assert_eq!(sum(&["▁java", "er"]), 0.0);
++        assert_eq!(sum(&["▁java", "script", "er"]), 0.0);
++        assert_eq!(sum(&["▁new", "▁york", "."]), 0.0);
++        assert_eq!(sum(&["▁new", "▁york", "▁times", "."]), 15.0);
++        assert_eq!(sum(&["▁a", "▁new", "▁york", "▁java"]), 11.0 - 1.0 + 5.0);
++        let (other, q) = graph(&p[1..].iter().map(|p| p.as_str()).collect::<Vec<_>>(), &["javascript", "java"], true);
++        assert_eq!(total(&other, &q, &["▁java", "s", "▁new"]).round(), 6.0);
++        // "new york" is in two terms
++        assert_eq!(sum(&["▁a", "▁new", "▁york", "▁times"]), 10.0 + 15.0);
++    }
++
++    #[test]
++    fn a_term_inside_a_longer_one_that_does_not_go_on() {
++        let mut pieces = vec!["▁google", "▁kube", "▁engine", "▁cluster", "▁"];
++        pieces.extend("googlkubenix".split("").filter(|c| !c.is_empty()));
++        let (t, p) = graph(&pieces, &["kube", "google kube engine"], true);
++        let short = total(&t, &p, &["▁kube"]);
++        assert!(short > 0.0);
++        assert_eq!(total(&t, &p, &["▁google", "▁kube", "▁cluster"]), short);
++        assert_eq!(total(&t, &p, &["▁google", "▁kube", "▁", "e", "x"]), short);
++        assert_eq!(total(&t, &p, &["▁google", "▁kube"]), short);
++        assert!(total(&t, &p, &["▁google", "▁kube", "▁engine"]) > short);
++        let (t, p) = graph(&["東", "京", "大", "学", "病", "院", "棟"], &["大学", "東京大学病院"], false);
++        assert_eq!(total(&t, &p, &["東", "京", "大", "学", "病", "棟"]), 2.0);
++        assert_eq!(total(&t, &p, &["東", "京", "大", "学", "病", "院"]), 6.0);
++    }
++
++    #[test]
++    fn ordinary_words_count_as_one_token() {
++        let (t, p) = graph(&["▁who", "▁W", "H", "O", "▁s", "q", "l", "▁", "W", "s", "w", "h", "o", "▁w", "ho"], &["WHO", "SQL", "who sql"], true);
++        assert_eq!(t.ordinary, ["WHO"]);
++        assert_eq!(total(&t, &p, &["▁who"]), 1.0);
++        assert_eq!(total(&t, &p, &["▁W", "H", "O"]), 1.0);
++        assert_eq!(total(&t, &p, &["▁s", "q", "l"]), 3.0);
++    }
++
++    #[test]
++    fn words_can_begin_after_an_apostrophe() {
++        let (t, p) = graph(&["▁d", "'", "air", "bus", "▁", "a", "i", "r", "b", "u", "s", "▁«"], &["Airbus"], true);
++        let all = total(&t, &p, &["▁", "air", "bus"]);
++        assert!(all > 0.0);
++        assert_eq!(total(&t, &p, &["▁d", "'", "air", "bus"]), all);
++        assert_eq!(total(&t, &p, &["▁«", "air", "bus"]), all);
++        assert_eq!(total(&t, &p, &["▁d", "air", "bus"]), 0.0);
++        // but in Hindi, these are in the middle of a word
++        let (t, p) = graph(&["▁ग", "्", "रा", "म", "▁", "र", "ा"], &["राम"], true);
++        assert!(total(&t, &p, &["▁", "रा", "म"]) > 0.0);
++        assert_eq!(total(&t, &p, &["▁ग", "्", "रा", "म"]), 0.0);
++    }
++
++    #[test]
++    fn very_long_lines_do_no_harm() {
++        let line = "ab".repeat(20_000);
++        let (t, p) = graph(&["a", "b"], &[&line, "aab"], false);
++        assert!(total(&t, &p, &["a", "a", "b"]) > 0.0);
++    }
++
++    #[test]
++    fn letters_that_the_model_does_not_know() {
++        let (t, _) = graph(&["a", "b"], &["ab", "a麻"], false);
++        assert_eq!(t.unknown, ["a麻"]);
++        // the model has no "#", but it has an apostrophe and a space
++        let (t, p) = graph(&["▁", "a", "b", "'", "▁a"], &["a#", "a’b", "a–b", "ab*"], true);
++        assert_eq!(t.unknown, ["a#", "ab*"]);
++        assert!(total(&t, &p, &["▁a", "'", "b"]) > 1.0);
++        assert!(total(&t, &p, &["▁a", "▁", "b"]) > 1.0);
++        assert_eq!(total(&t, &p, &["▁a"]), 0.0);
++        let (t, p) = graph(&["▁", "a", "b", "▁a", "İ"], &["“ab” (b)", "İa", "[ba]"], true);
++        assert!(t.unknown.is_empty());
++        assert!(total(&t, &p, &["▁a", "b", "▁", "b"]) > 1.0);
++        let (t, p) = graph(&["a"], &["麻"], false);
++        assert_eq!(total(&t, &p, &["a", "a"]), 0.0);
++    }
++}

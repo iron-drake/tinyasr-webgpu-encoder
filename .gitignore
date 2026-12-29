@@ -1,0 +1,6 @@
+node_modules/
+dist/
+# Made by engine/build.sh
+engine/build/
+# An edited copy of TinyASR, from which engine/changes.patch is made
+engine/work/

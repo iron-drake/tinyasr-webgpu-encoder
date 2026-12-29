@@ -1,0 +1,27 @@
+{
+  "name": "tinyasr-webgpu-encoder",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TinyASR with its encoder on the GPU of the browser, and a list of terms that it should expect.",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iron-drake/tinyasr-webgpu-encoder.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "start": "vite preview --port 3000",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
+  }
+}

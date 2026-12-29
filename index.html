@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>TinyASR on your GPU</title>
+    <link rel="icon" href="/icon.svg" />
+    <link rel="stylesheet" href="/src/style.css" />
+    <script type="module" src="/src/page.ts"></script>
+  </head>
+  <body>
+    <header>
+      <h1>TinyASR on your GPU</h1>
+      <p>
+        Telegram's small speech model, running in this browser. Nothing you say leaves your device. The first time, it
+        downloads 33 MB for English and 39 MB for Japanese.
+      </p>
+    </header>
+
+    <main>
+      <section aria-labelledby="speed-title">
+        <h2 id="speed-title">How fast is it here?</h2>
+        <p>Writes down the same three recordings on the CPU and on the GPU, several times each. Takes about a minute.</p>
+        <p class="actions">
+          <button id="measure" type="button">Measure</button>
+          <button id="copy" type="button" class="quiet" hidden>Copy the results</button>
+        </p>
+        <p id="measure-status" class="status" role="status"></p>
+        <p id="verdict" role="status"></p>
+        <div id="results" class="scroll"></div>
+        <details id="details" hidden>
+          <summary>Details</summary>
+          <pre id="log"></pre>
+        </details>
+      </section>
+
+      <section aria-labelledby="terms-title">
+        <h2 id="terms-title">Teach it your terms</h2>
+        <p>Names, products, jargon: one per line. <span id="hint"></span> Then say a sentence with them.</p>
+        <div class="columns">
+          <div class="field">
+            <label for="terms">Your terms</label>
+            <textarea id="terms" rows="8" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea>
+          </div>
+          <div class="side">
+            <div class="field">
+              <label for="language">You speak</label>
+              <select id="language">
+                <option value="en">English</option>
+                <option value="ja">Japanese</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="strength">How strongly to expect them</label>
+              <select id="strength">
+                <option value="gentle">A little</option>
+                <option value="usual" selected>Usual</option>
+                <option value="strong">Strongly</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <p class="actions">
+          <button id="record" type="button">Record</button>
+          <button id="again" type="button" class="quiet" hidden>Write it down again</button>
+          <audio id="playback" controls hidden></audio>
+        </p>
+        <p id="record-status" class="status" role="status"></p>
+        <dl id="texts" hidden>
+          <div>
+            <dt>Without your terms</dt>
+            <dd id="without"></dd>
+          </div>
+          <div>
+            <dt>With your terms</dt>
+            <dd id="with"></dd>
+          </div>
+        </dl>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        <a href="https://github.com/dkaraush/tinyasr">TinyASR</a> by Telegram, GPL 3 or later, and so is this page (<a
+          href="https://github.com/iron-drake/tinyasr-webgpu-encoder"
+          >source code</a
+        >). The recordings are from <a href="https://huggingface.co/datasets/google/fleurs">FLEURS</a> (CC BY 4.0) and from John
+        F. Kennedy's inaugural address (public domain). <a href="/third-party-licences.txt">Other licences</a>
+      </p>
+    </footer>
+  </body>
+</html>
